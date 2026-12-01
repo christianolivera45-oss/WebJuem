@@ -1,5 +1,18 @@
 [
   {
+    "id": "local-1795529024875-836",
+    "severity": "warning",
+    "alertType": "unauthorized_attempt",
+    "message": "Intento no autorizado en GET /api/admin/alerts.",
+    "details": {
+      "ip": "127.0.0.1",
+      "route": "/api/admin/alerts"
+    },
+    "productId": null,
+    "acknowledged": false,
+    "createdAt": "2026-11-24T14:03:44.875Z"
+  },
+  {
     "id": "local-1795180508751-830",
     "severity": "warning",
     "alertType": "bulk_modification",

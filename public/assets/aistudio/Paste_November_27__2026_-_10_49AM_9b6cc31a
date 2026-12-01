@@ -1,0 +1,502 @@
+## **JUEM ERP — revisión del nuevo informe P0.1**
+
+El documento mejora bastante respecto a la versión anterior: corrige la función `STABLE` que escribía en tablas temporales, incorpora el vínculo de idempotencia con el operador, elimina los `FOR SHARE` de los triggers diferidos y agrega controles de `DELETE` y `TRUNCATE`.
+
+Pero **las correcciones todavía no cierran todos los bloqueantes que el propio informe marca como corregidos**. Encontré fallos importantes en autorización, snapshots de combos, migración de variantes, expiración de reservas y permisos efectivos.
+
+Coincido con su dictamen final: **P0.1 sigue ABIERTO y FASE B NO AUTORIZADA**. No tomaría todavía este SQL como especificación aprobada para implementar.&#x20;
+
+Nuevo documento de texto.txt
+
+
+
+## **Bloqueantes que siguen abiertos**
+
+### **1. Autorización: persiste un bypass por valores NULL**
+
+En `fn_require_active_session()` sigue apareciendo:
+
+```
+IF NOT (v_op.role = ANY(p_allowed_roles)) THEN
+```
+
+No alcanza con comprobar que el array no sea NULL o vacío. Si contiene un elemento NULL y el rol no coincide, la expresión puede resultar NULL. En un `IF` de PL/pgSQL eso no equivale a TRUE, por lo que no se ejecuta el rechazo.
+
+Debe validar que todos los roles permitidos sean no nulos y no vacíos, y que la comparación del rol autorizado resulte explícitamente TRUE; por ejemplo, usando `IS DISTINCT FROM TRUE`.
+
+Además:
+
+- `deactivate_admin_operator()` todavía puede desactivar al último superadministrador activo.
+- `revoke_admin_session()` permite que un `admin` revoque sesiones de otros operadores sin comprobar que el objetivo esté dentro de su ámbito de autorización.
+- Si la sesión destino no existe, devuelve una respuesta `ok: true` con `revoked: false`, en lugar de tratar el objetivo inexistente como un error.
+- La revalidación de sesión no demuestra que el `operator_id` de la sesión siga correspondiendo al operador que se bloqueó.
+
+Por tanto, **BLK-04 no está completamente corregido**.
+
+### **2. Permisos y RLS: el diseño no permite asegurar que las RPC funcionen**
+
+Esta es una de las contradicciones más importantes.
+
+En B.1.4 se revoca `EXECUTE` y luego no aparece el bloque efectivo de `GRANT EXECUTE` para las funciones `juem_api.*` que debe consumir `juem_app_runtime`. La matriz I afirma que esos permisos existen, pero no se ven concedidos en el SQL.
+
+También falta `GRANT USAGE ON SCHEMA public TO anon, authenticated`, pese a que se les otorga lectura sobre algunas tablas públicas.
+
+Y hay un problema más profundo: se activa `FORCE ROW LEVEL SECURITY` en tablas operativas, pero las políticas propuestas para `juem_app_runtime` son de `SELECT`. No aparecen políticas de escritura para el rol propietario de las funciones `SECURITY DEFINER`. Si `juem_migrator` está sujeto a RLS —como dice el propio diseño— las RPC pueden quedarse sin autorización para insertar o actualizar. PostgreSQL aplica denegación por defecto cuando RLS está habilitado y no existe una política que autorice la operación; `FORCE ROW LEVEL SECURITY` también somete al propietario de la tabla a esas políticas.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.postgresql.org\&sz=32)
+
+PostgreSQL
+
+
+
+Además, el preflight no demuestra que `juem_migrator` sea propietario de las tablas preexistentes ni que disponga de los privilegios necesarios para modificarlas.
+
+Por último, varias funciones `SECURITY DEFINER` incluyen `public` en `search_path` y no fijan `pg_temp` al final. Hay que demostrar que todos los esquemas del camino son confiables y que ningún usuario no confiable puede crear objetos que suplanten referencias utilizadas por esas funciones. La documentación de PostgreSQL recomienda excluir esquemas escribibles por usuarios no confiables y colocar `pg_temp` al final.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.postgresql.org\&sz=32)
+
+PostgreSQL
+
+
+
+**Conclusión: BLK-01 sigue PARCIAL y el bloque de permisos no está listo.**
+
+### **3. El snapshot de combos todavía puede ser manipulado**
+
+En `fn_validate_order_item_variant()`, el código construye el snapshot desde el combo autorizado cuando se inserta una línea o cuando cambia el producto, pero no lo vuelve a construir si alguien actualiza una línea existente y envía otro `combo_snapshot` no nulo.
+
+Después valida que los componentes existan y sean utilizables, pero **no comprueba que la composición sea la que estaba autorizada para esa línea**.
+
+Eso significa que una edición de una línea todavía modificable podría sustituir su composición comercial por otra válida pero distinta.
+
+También falta resolver la conversión de un producto físico usado históricamente a combo: `save_combo_product()` no comprueba el historial de `order_items`. Las ventas anteriores podrían empezar a interpretarse como líneas de combo porque `fn_compute_order_demand()` usa también el `p.is_combo` actual.
+
+**BLK-10 debe volver a PARCIAL.**
+
+### **4. La migración a variantes todavía puede falsear el historial**
+
+En `migrate_product_stock_to_first_variant()` se marca:
+
+```
+UPDATE public.orders
+SET legacy_stock_deducted = true
+...
+AND EXISTS (
+  SELECT 1
+  FROM public.inventory_movements im
+  WHERE ...
+    AND im.product_id = p_product_id
+    AND im.movement_type = 'venta'
+    AND im.estado = 'confirmada'
+);
+```
+
+La existencia de un solo movimiento de venta para ese producto y pedido no demuestra que se haya descontado toda la demanda histórica.
+
+El problema es mayor porque `legacy_stock_deducted` se utiliza después para omitir la comprobación de consumo completo de **todo el pedido**, no solamente del producto migrado. Así, una evidencia parcial de un producto podría eximir de verificar los demás productos del pedido.
+
+También se establece `legacy_unresolved_variant = true` para líneas históricas, pero `fn_compute_order_demand()` no utiliza esa marca para impedir que esas líneas se contabilicen como demanda sin variante. Una vez creada la primera variante, esas líneas podrían continuar siendo procesadas a nivel de producto padre, sin resolver su variante histórica.
+
+**BLK-11 no está corregido; debe permanecer abierto.**
+
+### **5. La comprobación de reservas no cubre todos los estados**
+
+`fn_assert_order_reservation_completeness()` compara correctamente la demanda por producto y variante mediante `FULL OUTER JOIN`, pero solo aplica comprobaciones completas a algunos estados.
+
+No cubre de manera explícita otros estados operativos como `en_preparacion`, `listo_para_retirar` o `despachado_correo`. Un pedido en uno de esos estados puede quedar fuera de las ramas de validación de consumo.
+
+Además:
+
+- En estados abiertos no exige que una eventual pre-reserva coincida con la demanda exacta.
+- `legacy_stock_deducted` permite omitir toda la comprobación de consumo.
+- `fn_validate_stock_reservation()` permite pasar una reserva vencida a `consumed`, porque no exige que siga vigente al consumirla.
+- `fn_guard_order_item_mutation()` no cubre `INSERT`; por lo tanto, no aplica la misma validación del pedido padre que en `UPDATE` y `DELETE`.
+
+**BLK-08 y BLK-09 deben volver a PARCIAL.**
+
+### **6. El vencimiento puede liberar un cupón antes de tiempo**
+
+En `expire_stock_reservations()` se vencen las reservas que cumplen el cutoff. Después, las redenciones del pedido se actualizan todas a `expired`:
+
+```
+WHERE cr.order_id = ANY(v_expired_oids)
+  AND cr.status = 'reserved'
+```
+
+Pero `v_expired_oids` identifica pedidos que tuvieron **al menos una reserva vencida**. No demuestra que todas sus reservas hayan vencido.
+
+Si un pedido conserva otra reserva vigente, el proceso podría expirar igualmente su redención del cupón y reducir `uses_count`.
+
+Además, esta línea vuelve a ocultar inconsistencias del contador:
+
+```
+uses_count = GREATEST(0, uses_count - v_coupon_rec.dec_qty)
+```
+
+Si el contador no alcanza, no debería corregirse silenciosamente a cero: debería detectarse y bloquearse la operación.
+
+Hay también una consulta de transición de pedidos duplicada en B.4.3 que el propio documento ordena omitir mediante una nota posterior. Una especificación consolidada no debería contener un bloque que se presenta como SQL completo y luego necesita una instrucción textual para retirarlo.
+
+**BLK-07 y BLK-14 deben volver a PARCIAL.**&#x20;
+
+Nuevo documento de texto.txt
+
+
+
+### **7. El ledger sigue aceptando movimientos no definidos**
+
+`fn_validate_inventory_movement_insert()` comprueba que `movement_type` no sea NULL ni vacío, pero no impone una lista blanca de tipos permitidos. Un valor arbitrario que no entre en ninguna de las ramas de signo o transferencia podría superar las validaciones.
+
+También quedan dos defectos:
+
+- `stock_inicial` solo exige `stock_anterior = 0` y ausencia de movimientos confirmados en la sucursal indicada. No verifica el stock cero en ambas sucursales, las reservas ni el historial completo del producto/variante.
+- La RPC `adjust_inventory_manual()` no implementa el conteo físico como valor contado. Recibe un delta; cuando el delta es cero devuelve `no_op` y no registra movimiento. Por lo tanto, todavía no satisface el requisito de que un inventario físico coincidente también deje evidencia.
+
+**BLK-12 debe volver a PARCIAL.**
+
+### **8. El DDL sigue sin reconciliar estructuras preexistentes**
+
+Hay una mejora al eliminar normalizaciones silenciosas, pero persisten problemas:
+
+- `CREATE TABLE IF NOT EXISTS` no añade ni corrige columnas y restricciones cuando la tabla ya existe.
+- No se muestra una reconciliación estructural completa para `idempotency_keys`, `admin_operators`, `admin_sessions` y `stock_reservations`.
+- Se agregan restricciones de suma de stock, pero no se establece explícitamente `stock NOT NULL` en `products` ni en `product_variants`.
+- Tampoco se diagnostican previamente todas las anomalías que podrían impedir crear las restricciones, como stock negativo, diferencias entre padre y variantes, reservas duplicadas o ciertos datos inválidos de cupones.
+
+Esto último es importante: PostgreSQL considera satisfecha una restricción `CHECK` si la expresión da TRUE **o NULL**. Por eso `CHECK (stock = stock_pinamar + stock_montevideo)` no sustituye a `NOT NULL` para la columna `stock`.&#x20;
+
+[image](https://www.google.com/s2/favicons?domain=https://www.postgresql.org\&sz=32)
+
+PostgreSQL
+
+
+
+La sección H propone verificar catálogos después, pero eso no reemplaza la reconciliación previa ni define cómo resolver cada estructura divergente.
+
+**BLK-13 sigue PARCIAL.**
+
+### **9. El mecanismo de idempotencia mezcla dos modelos incompatibles**
+
+`fn_claim_idempotency()` crea o actualiza el estado `processing` y le asigna un lease, pero las RPC consumidoras ejecutan el reclamo y las mutaciones dentro de la misma llamada/transacción.
+
+Si la RPC falla y lanza una excepción, las modificaciones de esa transacción —incluyendo el `INSERT` o el `UPDATE` del registro de idempotencia— se revierten. Por tanto, la marca `failed` que se actualiza justo antes de lanzar una excepción tampoco queda persistida.
+
+El diseño usa el lease como si el reclamo pudiera quedar durablemente registrado antes de ejecutar los efectos, pero no separa esa etapa en otra transacción. Debe elegirse y documentarse un único modelo: idempotencia transaccional atómica, o reclamo durable separado con recuperación explícita. No pueden mezclarse ambos comportamientos como están ahora.
+
+Además, la comprobación de efectos parciales del lease vencido solo consulta `inventory_movements`; no contempla otros posibles efectos operativos, como reservas o redenciones.
+
+**BLK-03 debe volver a PARCIAL.**
+
+## **Estado que recomiendo para los bloqueantes**
+
+| Bloqueante                                  | Estado que corresponde ahora |
+| ------------------------------------------- | ---------------------------- |
+| BLK-01 — Permisos y RLS                     | PARCIAL                      |
+| BLK-02 — Preflight real                     | NO VERIFICABLE               |
+| BLK-03 — Idempotencia                       | PARCIAL                      |
+| BLK-04 — Autenticación y sesiones           | PARCIAL                      |
+| BLK-05 — Ajuste manual                      | PARCIAL                      |
+| BLK-06 — Reserva de stock                   | PARCIAL                      |
+| BLK-07 — Expiración                         | PARCIAL                      |
+| BLK-08 — Validaciones de reservas e ítems   | PARCIAL                      |
+| BLK-09 — Completitud y estados              | PARCIAL                      |
+| BLK-10 — Snapshots de combos                | PARCIAL                      |
+| BLK-11 — Migración a variantes              | ABIERTO                      |
+| BLK-12 — Ledger                             | PARCIAL                      |
+| BLK-13 — DDL reconciliatorio                | PARCIAL                      |
+| BLK-14 — Cupones                            | PARCIAL                      |
+| BLK-15 — Cinco RPC pendientes               | PENDIENTE                    |
+| BLK-16 — Escrituras directas de Express     | PENDIENTE                    |
+| BLK-17 — Estado real de PostgreSQL/Supabase | NO VERIFICABLE               |
+
+## **Qué le pediría ahora a Gemini**
+
+No le pediría otra reescritura general que vuelva a declarar corregidos los mismos defectos. Le pediría una última corrección estática, centrada en demostrar que cada contrato es coherente con sus consumidores, triggers, permisos y estados.
+
+# JUEM ERP — P0.1 — CORRECCIÓN DE BLOQUEANTES RESIDUALES Y CIERRE REAL DE FASE A
+
+## MODO OBLIGATORIO: FASE A — ANÁLISIS ESTÁTICO EXCLUSIVAMENTE
+
+Trabajar exclusivamente sobre los archivos locales del repositorio y la especificación SQL consolidada del informe anterior.
+
+**PROHIBIDO:**
+
+- Ejecutar SQL, scripts, consultas, migraciones o pruebas.
+- Modificar archivos del repositorio.
+- Aplicar DDL/DML o conectarse a PostgreSQL/Supabase.
+- Declarar verificados objetos, permisos o datos de la instancia viva que no hayan sido inspeccionados.
+- Incluir, consultar, reconstruir, comparar o utilizar el pedido histórico excluido ni sus conciliaciones, bajo ninguna circunstancia.
+
+FASE B continúa NO AUTORIZADA.
+
+Etiquetas obligatorias:
+
+- [EXISTENTE]\: comprobado directamente en archivos locales.
+- [PROPUESTO]\: diseño o SQL objetivo todavía no aplicado.
+- [NO VERIFICABLE]\: requiere inspección de la instancia PostgreSQL/Supabase viva.
+
+## OBJETIVO
+
+Corregir los defectos residuales detectados en la última especificación P0.1. No basta con describirlos: hay que revisar los cuerpos SQL completos, sus consumidores, los triggers, las restricciones, el DAG de locks y los privilegios efectivos.
+
+No declarar un bloqueante CORREGIDO mientras exista una contradicción en el SQL propuesto o entre ese SQL y su consumidor.
+
+## 1. AUTORIZACIÓN, SESIONES E IDEMPOTENCIA
+
+### 1.1 fn_require_active_session
+
+Corregir el bypass de `p_allowed_roles`:
+
+- Rechazar arrays NULL, vacíos o que contengan elementos NULL/blancos.
+- La autorización debe exigir que la comparación de rol resulte explícitamente TRUE.
+- No permitir que una condición SQL NULL se interprete como autorización.
+- Revalidar después de bloquear que la sesión siga perteneciendo al operador bloqueado.
+- Definir la inmutabilidad de `admin_sessions.operator_id` y cómo se impide su reasignación.
+
+### 1.2 Gobernanza de operadores
+
+Corregir:
+
+- Prohibir desactivar al último superadministrador activo.
+- Definir locks suficientes para comprobar y preservar esa condición bajo concurrencia.
+- Un admin no puede revocar sesiones de superadmins ni de otros operadores fuera de su ámbito.
+- Establecer la regla explícita para revocación de sesión propia.
+- Una sesión inexistente debe producir un error, no un resultado `ok=true, revoked=false`.
+- Validar el objetivo y su operador asociado antes de modificarlo.
+
+### 1.3 Idempotencia: resolver el modelo transaccional
+
+La especificación actual reclama `processing`, asigna un lease, ejecuta mutaciones y completa la clave dentro de la misma transacción. Cuando se produce una excepción, los cambios de esa transacción se revierten, incluido el `UPDATE status='failed'` seguido de `RAISE EXCEPTION`.
+
+Debe elegirse un diseño coherente:
+
+- Modelo A: idempotencia completamente atómica dentro de la transacción de la RPC, sin afirmar que el estado `processing` queda durablemente reservado antes de los efectos.
+- Modelo B: reclamo durable en una transacción separada, con lease, worker/recovery y garantías explícitas para reanudar o conciliar efectos.
+
+No mezclar ambos modelos.
+
+En cualquiera de los dos:
+
+- Vincular siempre la clave al actor y al hash del payload.
+- Impedir que un actor diferente obtenga una respuesta cacheada.
+- Especificar qué sucede con cualquier efecto parcial, no solamente con `inventory_movements`.
+- Definir expresamente el tratamiento de `failed`, `processing` vencido y respuestas completadas.
+- Mantener el orden L0 -> L1 -> L2 en todas las rutas.
+
+Entregar el SQL completo corregido y una matriz de comportamiento por estado.
+
+## 2. PERMISOS, OWNERSHIP, RLS Y SECURITY DEFINER
+
+Rehacer la sección B.1.4 como contrato ejecutable coherente, sin aplicarlo.
+
+Comprobar y definir expresamente:
+
+- USAGE/CREATE de `public`, `juem_private`, `juem_api` y `extensions`.
+- Revocación de permisos directos e heredados relevantes para `PUBLIC`, `anon`, `authenticated`, `juem_app_runtime` y demás roles existentes identificables.
+- GRANT EXECUTE explícito a `juem_app_runtime` únicamente para las RPC públicas autorizadas.
+- No otorgar EXECUTE de funciones internas privadas al runtime.
+- USAGE de esquemas requerido para `anon` y `authenticated`, sin darles acceso adicional.
+- Políticas SELECT necesarias para el catálogo público y condiciones para mostrar solo filas habilitadas.
+- Políticas y privilegios necesarios para que las RPC SECURITY DEFINER puedan escribir bajo FORCE RLS.
+- Ownership real de las tablas existentes frente al propietario de cada función SECURITY DEFINER.
+- Ausencia de permisos DML directos del runtime sobre productos, variantes, ledger, reservas y pedidos.
+- Riesgos de `service_role`, superusuarios, propietarios y BYPASSRLS claramente separados de lo verificable localmente.
+
+No basta con declarar que los permisos existen en una matriz: cada GRANT, REVOKE, política y condición debe aparecer en el SQL o quedar marcado como NO VERIFICABLE.
+
+Revisar todos los `search_path` de funciones SECURITY DEFINER:
+
+- Solo esquemas confiables.
+- `pg_catalog` primero.
+- `pg_temp` al final.
+- Ningún esquema escribible por usuarios no confiables.
+- Referencias sensibles calificadas explícitamente.
+
+Verificar que la configuración no contradiga el acceso requerido por las funciones.
+
+## 3. COMBOS Y SNAPSHOTS HISTÓRICOS
+
+Corregir `fn_validate_order_item_variant()`:
+
+- En INSERT, construir el snapshot desde la definición autorizada del combo.
+- En UPDATE, no aceptar que el cliente sustituya un snapshot histórico por otra composición válida pero diferente.
+- Definir la inmutabilidad del snapshot una vez creada la línea, o una regla explícita para modificarlo únicamente en pedidos editables sin reservas y con autorización.
+- No reconstruir snapshots históricos desde la definición viva actual.
+- Validar cada `productId`, `variantId`, cantidad y pertenencia exacta de variante al producto.
+- Rechazar componentes duplicados si la regla comercial no los permite, o definir inequívocamente su agregación.
+
+Corregir `save_combo_product()`:
+
+- No convertir un producto físico en combo si existen líneas históricas cuya demanda se volvería ambigua.
+- Exigir snapshots históricos verificables o bloquear la conversión.
+- Definir qué ocurre con combos existentes, pedidos abiertos, reservas y líneas sin snapshot.
+- Coordinar el advisory lock con todos los procesos que leen o modifican definiciones de combos.
+
+## 4. DEMANDA, ESTADOS Y COMPLETITUD
+
+Revisar `fn_compute_order_demand()` y `fn_assert_order_reservation_completeness()` conjuntamente.
+
+Requisitos:
+
+- Comparación exacta por `(product_id, variant_id)`.
+- No admitir mezcla incoherente de `reserved` y `consumed`.
+- No consumir reservas vencidas.
+- No aceptar estados de pedido desconocidos sin una regla explícita.
+- Cubrir todos los estados existentes en `src/types.ts` y los propuestos, incluidos los estados de preparación, retiro y despacho.
+- Cada estado debe definir cantidades y estados permitidos de reservas y redenciones.
+- Exigir cobertura exacta de demanda para pedidos pagados y en preparación, salvo una excepción histórica delimitada y demostrable.
+- No permitir que `legacy_stock_deducted` en una orden exima la comprobación de todos sus productos.
+- Los pedidos con `bypass_stock_deduction` deben conservar validaciones comerciales y prohibir cualquier reserva.
+
+La matriz de estados debe coincidir exactamente con las ramas del trigger y las transiciones de todas las RPC.
+
+## 5. MIGRACIÓN A VARIANTES
+
+Corregir `migrate_product_stock_to_first_variant()`.
+
+No marcar `legacy_stock_deducted=true` porque exista un solo movimiento de venta del producto en el pedido.
+
+La verificación debe demostrar, por cada línea histórica:
+
+- Correspondencia exacta de producto y variante cuando exista.
+- Cantidad completa descontada.
+- Ausencia de duplicaciones y movimientos ajenos.
+- Correspondencia de todas las líneas que quedarían exentas de consumo.
+- Estados compatibles y ausencia de reservas abiertas o ambiguas.
+
+La marca de migración no puede eximir globalmente a otros productos del mismo pedido.
+
+`legacy_unresolved_variant` debe tener una semántica efectiva:
+
+- O bien `fn_compute_order_demand()` la reconoce y bloquea toda operación incompatible hasta resolverla.
+- O bien se propone otro mecanismo explícito de cuarentena que no permita reservar o consumir stock ambiguo.
+
+Bloquear la migración ante estados de preparación, retiro, despacho, entrega u otros estados que no puedan clasificarse con certeza. No inventar equivalencias: contrastar con `src/types.ts` y el código existente.
+
+## 6. RESERVAS Y EXPIRACIÓN
+
+Corregir `fn_validate_stock_reservation()`:
+
+- Prohibir consumir una reserva cuyo `expires_at` ya venció.
+- Validar estado del pedido y transición permitida.
+- Preservar inmutabilidad estructural.
+- Rechazar valores NULL o estados desconocidos.
+- Garantizar que toda transición tenga timestamps coherentes.
+
+Corregir `expire_stock_reservations()`:
+
+- Mantener las fases globales de locks.
+- Revalidar después de bloquear.
+- Expirar únicamente reservas cuyo cutoff se cumpla.
+- Expirar la redención del cupón únicamente cuando corresponda liberar el cupón del pedido completo y no queden reservas vigentes.
+- Decrementar `uses_count` con comprobación de consistencia; no utilizar `GREATEST(0, ...)` para ocultar diferencias.
+- Evitar transiciones duplicadas de órdenes.
+- Eliminar del cuerpo SQL el bloque transicional duplicado que la nota final indica omitir.
+- Mantener historial de estado y alertas de manera coherente.
+
+## 7. LEDGER Y AJUSTES DE INVENTARIO
+
+Corregir `fn_validate_inventory_movement_insert()`:
+
+- Definir una lista blanca exhaustiva de `movement_type`.
+- Rechazar cualquier tipo desconocido.
+- Validar signo, sucursal, destino, snapshots y ecuación según cada tipo.
+- Validar anulación simétrica y correspondencia con el movimiento original.
+- Definir los dos movimientos de una transferencia y sus anulaciones como un contrato completo, no como registros independientes ambiguos.
+- Bloquear doble reversión.
+- Mantener idempotencia estricta.
+
+`stock_inicial` debe exigir:
+
+- Stock previo cero en ambas sucursales.
+- Ausencia de reservas.
+- Ausencia de movimientos históricos aplicables al producto/variante según la regla de negocio.
+- No utilizarlo como ajuste manual encubierto.
+
+`inventario_fisico` debe permitir delta cero y registrar igualmente el control físico.
+
+Corregir `adjust_inventory_manual()` o diseñar la RPC correspondiente para recibir el conteo físico y calcular `delta = cantidad_contada - stock_actual`. No devolver `no_op` sin registrar evidencia cuando se trate de un inventario físico coincidente.
+
+## 8. DELETE CONTROLADO Y TRIGGERS
+
+`fn_block_catalog_and_reservation_delete()` actualmente permite DELETE bajo `save_product_catalog` sin comprobar `TG_TABLE_NAME`. Eso puede habilitar borrados en tablas que no son catálogo.
+
+Restringir el permiso a tablas concretas y operaciones expresamente autorizadas. Las tablas de pedidos, pagos, reservas, cupones y redenciones no deben quedar habilitadas por el contexto genérico de guardado de catálogo.
+
+Verificar:
+
+- Eventos INSERT/UPDATE/DELETE/TRUNCATE.
+- Triggers realmente declarados para cada función.
+- Orden alfabético de triggers BEFORE.
+- Diferibilidad y eventos de constraint triggers.
+- Protección append-only.
+- Cobertura de INSERT en `order_items` con validación del pedido padre.
+- Protección contra cambios de estado que no disparen las validaciones correspondientes.
+
+## 9. DDL RECONCILIATORIO
+
+No presentar `CREATE TABLE IF NOT EXISTS` como reconciliación.
+
+Para cada tabla existente:
+
+- Definir cómo detectar ausencia de columna, tipo incorrecto, NULL, default incorrecto, FK inexistente, constraint con definición diferente o índice inválido.
+- Definir el diagnóstico bloqueante antes de endurecer restricciones.
+- No normalizar ni eliminar datos históricos automáticamente.
+- Validar expresamente `stock NOT NULL` además de las columnas de sucursal.
+- No asumir que una constraint existente con el mismo nombre tiene la definición correcta.
+- Definir el procedimiento para `NOT VALID` y posterior `VALIDATE CONSTRAINT`.
+- Definir la reconciliación estructural de las tablas privadas de control, no solo su creación condicional.
+- Completar el uso real de `schema_migration_steps`, incluyendo identidad y checksum de cada paso, sin inventar valores de checksum.
+- Prevenir una aplicación parcialmente confirmada de DDL mediante un plan transaccional claramente definido.
+
+## 10. VEREDICTO Y ESTADOS BLK-01 A BLK-17
+
+Revisar uno por uno los estados. No mantener CORREGIDO cuando exista cualquiera de los defectos anteriores.
+
+Para cada BLK incluir:
+
+1. Estado: CORREGIDO, PARCIAL, PENDIENTE, ABIERTO o NO VERIFICABLE.
+2. Defectos restantes concretos.
+3. Sección SQL y función afectadas.
+4. Contrato exacto que falta.
+5. Evidencia del repositorio o razón por la cual requiere instancia viva.
+
+BLK-15 continúa PENDIENTE mientras falten los cuerpos completos de las RPC críticas.
+
+BLK-16 continúa PENDIENTE mientras Express siga escribiendo directamente donde debe llamar a RPC.
+
+BLK-17 continúa NO VERIFICABLE mientras no exista auditoría de solo lectura de la instancia real.
+
+## FORMATO DE ENTREGA
+
+A. Resumen ejecutivo con dictamen P0.1.
+
+B. Tabla de defectos nuevos y residuales.
+
+C. Correcciones SQL completas, sin pseudocódigo ni bloques transicionales que haya que omitir manualmente.
+
+D. Contrato único de locks, incluyendo triggers y locks implícitos.
+
+E. Matriz de estados y transiciones consistente con el código.
+
+F. Matriz de privilegios efectivos, políticas RLS y ownership.
+
+G. Matriz de idempotencia y recuperación transaccional.
+
+H. DDL reconciliatorio y diagnóstico bloqueante.
+
+I. Matriz de triggers realmente declarados.
+
+J. Estado honesto de BLK-01 a BLK-17.
+
+K. Dictamen final.
+
+**No declarar FASE A cerrada si persisten contradicciones entre SQL, triggers, permisos, estados, idempotencia o consumidores. No autorizar ni recomendar FASE B.**
+
+No ejecutar absolutamente nada. Entregar solamente el análisis estático, las correcciones propuestas y los bloqueantes que aún no puedan resolverse.
+
+## **Mi recomendación**
+
+No pasaría todavía a FASE B. Esta versión avanzó, pero los problemas que quedan no son detalles de estilo: afectan la autorización de operadores, la posibilidad real de ejecutar las RPC, la conservación del historial comercial y la integridad del inventario.
+
+Primero hay que conseguir que Gemini entregue una especificación que no tenga contradicciones internas. Después, en una etapa distinta y expresamente autorizada, corresponderá hacer la auditoría de solo lectura de la instancia real.
