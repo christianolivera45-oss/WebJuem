@@ -1,8 +1,9 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import { Globe, MapPin, Accessibility } from "lucide-react";
 import { ShopState } from "../types";
+import { lazyWithRetry } from "../utils/lazyWithRetry";
 
-const GoogleReviewsCompact = lazy(() => import("./GoogleReviewsCompact"));
+const GoogleReviewsCompact = lazyWithRetry(() => import("./GoogleReviewsCompact"));
 
 interface StorefrontFooterProps {
   store: ShopState;

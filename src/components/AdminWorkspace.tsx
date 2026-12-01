@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback, useRef, FormEvent, lazy, Suspense } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef, FormEvent, Suspense } from "react";
 import { AlertCircle, HelpCircle, Package, X } from "lucide-react";
 import {
   Product,
@@ -18,8 +18,10 @@ import {
 } from "../types";
 import { DEFAULT_SETTINGS, normalizeText } from "../utils/shopLogic.tsx";
 import { getComboDynamicStocks } from "../utils/storefrontHelpers";
+import { lazyWithRetry } from "../utils/lazyWithRetry";
+import ErrorBoundary from "./ErrorBoundary";
 
-const AdminConsole = lazy(() => import("./AdminConsole"));
+const AdminConsole = lazyWithRetry(() => import("./AdminConsole"));
 
 export interface AdminWorkspaceProps {
   store: ShopState;
@@ -363,9 +365,11 @@ export default function AdminWorkspace({
         const data = await res.json();
         if (data.valid && data.user?.role === "admin") {
           setAuthToken(token);
-          const fresh = await fetchStoreData(true, token);
-          if (fresh?.settings) {
-            setEditingSettings({ ...DEFAULT_SETTINGS, ...fresh.settings });
+          if (!(store as any)?.isAdminScope) {
+            const fresh = await fetchStoreData(true, token);
+            if (fresh?.settings) {
+              setEditingSettings({ ...DEFAULT_SETTINGS, ...fresh.settings });
+            }
           }
         } else {
           onLogout();
@@ -2786,14 +2790,15 @@ export default function AdminWorkspace({
   return (
     <>
       {shouldRenderAdminConsole && (
-        <Suspense
-          fallback={
-            <div className="min-h-[60vh] flex items-center justify-center">
-              <div className="w-8 h-8 border-2 border-[#D4A55A] border-t-transparent rounded-full animate-spin" />
-            </div>
-          }
-        >
-          <AdminConsole
+        <ErrorBoundary fallbackTitle="No se pudo cargar la consola de administración">
+          <Suspense
+            fallback={
+              <div className="min-h-[60vh] flex items-center justify-center">
+                <div className="w-8 h-8 border-2 border-[#D4A55A] border-t-transparent rounded-full animate-spin" />
+              </div>
+            }
+          >
+            <AdminConsole
             ctx={{
               activeTab,
               adminProductCategoryFilter,
@@ -3076,7 +3081,8 @@ export default function AdminWorkspace({
               usernameInput
             }}
           />
-        </Suspense>
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {customAlert && customAlert.show && (

@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from "react";
 import { ShopState, Order, Bill } from "../types";
+import { buildProductLookup, calculateOrderFinancials } from "../utils/finance";
 import { 
   DollarSign, 
   TrendingUp, 
@@ -39,111 +40,113 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
 
   const orders: Order[] = useMemo(() => store.orders || [], [store.orders]);
   const bills: Bill[] = useMemo(() => store.bills || [], [store.bills]);
+  const productLookup = useMemo(
+    () => buildProductLookup(store.products, store.historicalProductCosts),
+    [store.products, store.historicalProductCosts]
+  );
 
-  // Unified filter helper for both orders and bills
-  const filteredData = useMemo(() => {
-    // 1. Filter Approved Sales (Only approved status counts as actual income)
-    const approvedOrders = orders.filter(o => o.status === "pago_aprobado").filter(o => {
-      // Branch filter
-      if (branchFilter !== "all" && (o.depositoOrigen || "Pinamar") !== branchFilter) return false;
-
-      // Date filter
-      const oDate = new Date(o.createdAt);
+  // Unified date filter helper (shared by filteredData and branchBreakdown)
+  const matchesDatePeriod = useMemo(() => {
+    return (dateObj: Date) => {
       if (dateFilterType === "this-month") {
         const today = new Date();
-        const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
-        if (oDate < firstDay) return false;
-      } else if (dateFilterType === "last-month") {
+        const firstDay = new Date(today.getFullYear(), today.getMonth(), 1, 0, 0, 0, 0);
+        return dateObj >= firstDay;
+      }
+      if (dateFilterType === "last-month") {
         const today = new Date();
-        const firstDayLastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-        const lastDayLastMonth = new Date(today.getFullYear(), today.getMonth(), 0);
-        if (oDate < firstDayLastMonth || oDate > lastDayLastMonth) return false;
-      } else if (dateFilterType === "custom") {
+        const firstDayLastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1, 0, 0, 0, 0);
+        const lastDayLastMonth = new Date(today.getFullYear(), today.getMonth(), 0, 23, 59, 59, 999);
+        return dateObj >= firstDayLastMonth && dateObj <= lastDayLastMonth;
+      }
+      if (dateFilterType === "custom") {
         if (startDate) {
           const start = new Date(startDate + "T00:00:00");
-          if (oDate < start) return false;
+          if (dateObj < start) return false;
         }
         if (endDate) {
-          const end = new Date(endDate + "T23:59:59");
-          if (oDate > end) return false;
+          const end = new Date(endDate + "T23:59:59.999");
+          if (dateObj > end) return false;
         }
       }
       return true;
+    };
+  }, [dateFilterType, startDate, endDate]);
+
+  // Period-filtered orders and bills (before branchFilter)
+  const periodFilteredData = useMemo(() => {
+    const periodOrders = orders
+      .filter(o => o.status === "pago_aprobado")
+      .filter(o => matchesDatePeriod(new Date(o.createdAt)));
+
+    const periodBills = bills.filter(b => matchesDatePeriod(new Date(b.date + "T12:00:00")));
+
+    return { periodOrders, periodBills };
+  }, [orders, bills, matchesDatePeriod]);
+
+  // Unified filter helper for both orders and bills (including branchFilter)
+  const filteredData = useMemo(() => {
+    const approvedOrders = periodFilteredData.periodOrders.filter(o => {
+      if (branchFilter !== "all" && (o.depositoOrigen || "Pinamar") !== branchFilter) return false;
+      return true;
     });
 
-    // 2. Filter Bills
-    const filteredBills = bills.filter(b => {
-      // Branch filter
+    const filteredBills = periodFilteredData.periodBills.filter(b => {
       if (branchFilter !== "all" && (b.depositoOrigen || "Pinamar") !== branchFilter) return false;
-
-      // Date filter
-      const bDate = new Date(b.date + "T12:00:00");
-      if (dateFilterType === "this-month") {
-        const today = new Date();
-        const firstDay = new Date(today.getFullYear(), today.getMonth(), 1);
-        if (bDate < firstDay) return false;
-      } else if (dateFilterType === "last-month") {
-        const today = new Date();
-        const firstDayLastMonth = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-        const lastDayLastMonth = new Date(today.getFullYear(), today.getMonth(), 0);
-        if (bDate < firstDayLastMonth || bDate > lastDayLastMonth) return false;
-      } else if (dateFilterType === "custom") {
-        if (startDate) {
-          const start = new Date(startDate + "T00:00:00");
-          if (bDate < start) return false;
-        }
-        if (endDate) {
-          const end = new Date(endDate + "T23:59:59");
-          if (bDate > end) return false;
-        }
-      }
       return true;
     });
 
     return { approvedOrders, filteredBills };
-  }, [orders, bills, branchFilter, dateFilterType, startDate, endDate]);
+  }, [periodFilteredData, branchFilter]);
 
-  // Financial calculations
+  // Financial calculations aligned with JUEM canonical accounting criteria
   // Note: All values are summarized in UYU. USD totals are multiplied by 40 UYU for conversion consistency.
   const financials = useMemo(() => {
     const { approvedOrders, filteredBills } = filteredData;
 
     let incomeUYU = 0;
-    let incomeUSD = 0;
+    let cmvUYU = 0;
+    let commissionsUYU = 0;
+    let operatingProfitUYU = 0;
+    let shippingUYU = 0;
 
     let expenseUYU = 0;
     let expenseUSD = 0;
 
     approvedOrders.forEach(o => {
-      // Net product price sold = subtotal - discountAmount
-      const netVal = o.subtotal - o.discountAmount;
-      
-      // PaymentMethod check or currency - Orders on this web are typically in UYU. Let's assume UYU.
-      incomeUYU += netVal;
+      const calc = calculateOrderFinancials(o, productLookup);
+      incomeUYU += calc.productSalesNet;
+      cmvUYU += calc.cmv;
+      commissionsUYU += calc.totalCommissions;
+      operatingProfitUYU += calc.netOperatingProfit;
+      shippingUYU += calc.shippingCost;
     });
 
     filteredBills.forEach(b => {
       if (b.currency === "USD") {
         expenseUSD += b.total;
-        expenseUYU += (b.total * 40); // Standard approx UYU exchange
+        expenseUYU += (b.total * 40);
       } else {
         expenseUYU += b.total;
       }
     });
 
-    const netProfitUYU = incomeUYU - expenseUYU;
-    
-    // Calculate margin percent: Net Profit / Revenues
-    const profitMargin = incomeUYU > 0 ? (netProfitUYU / incomeUYU) * 100 : 0;
+    const netCashVsBillsUYU = incomeUYU - commissionsUYU - expenseUYU;
+    const profitMargin = incomeUYU > 0 ? (operatingProfitUYU / incomeUYU) * 100 : 0;
 
     return {
       incomeUYU,
+      cmvUYU,
+      commissionsUYU,
+      operatingProfitUYU,
+      shippingUYU,
       expenseUYU,
       expenseUSD,
-      netProfitUYU,
+      netProfitUYU: operatingProfitUYU,
+      netCashVsBillsUYU,
       profitMargin
     };
-  }, [filteredData]);
+  }, [filteredData, productLookup]);
 
   // Create chronological unified ledger list for the timeline
   const chronologicalLedger = useMemo(() => {
@@ -166,7 +169,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
 
     // Add Income
     approvedOrders.forEach(o => {
-      const netAmount = o.subtotal - o.discountAmount;
+      const netAmount = calculateOrderFinancials(o, productLookup).productSalesNet;
       list.push({
         id: o.id,
         date: o.createdAt.split("T")[0],
@@ -222,16 +225,16 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
 
   }, [filteredData, ledgerSearch, ledgerType]);
 
-  // Branch breakdowns
+  // Branch breakdowns (synchronized with active period filters & unified JUEM engine)
   const branchBreakdown = useMemo(() => {
-    const pinamarOrders = orders.filter(o => o.status === "pago_aprobado" && (o.depositoOrigen || "Pinamar") === "Pinamar");
-    const montevideoOrders = orders.filter(o => o.status === "pago_aprobado" && o.depositoOrigen === "Montevideo");
+    const pinamarOrders = periodFilteredData.periodOrders.filter(o => (o.depositoOrigen || "Pinamar") === "Pinamar");
+    const montevideoOrders = periodFilteredData.periodOrders.filter(o => o.depositoOrigen === "Montevideo");
 
-    const pinamarBills = bills.filter(b => (b.depositoOrigen || "Pinamar") === "Pinamar");
-    const montevideoBills = bills.filter(b => b.depositoOrigen === "Montevideo");
+    const pinamarBills = periodFilteredData.periodBills.filter(b => (b.depositoOrigen || "Pinamar") === "Pinamar");
+    const montevideoBills = periodFilteredData.periodBills.filter(b => b.depositoOrigen === "Montevideo");
 
-    const pinamarIncome = pinamarOrders.reduce((acc, o) => acc + (o.subtotal - o.discountAmount), 0);
-    const montevideoIncome = montevideoOrders.reduce((acc, o) => acc + (o.subtotal - o.discountAmount), 0);
+    const pinamarIncome = pinamarOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).productSalesNet, 0);
+    const montevideoIncome = montevideoOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).productSalesNet, 0);
 
     const pinamarExpense = pinamarBills.reduce((acc, b) => acc + (b.currency === "USD" ? b.total * 40 : b.total), 0);
     const montevideoExpense = montevideoBills.reduce((acc, b) => acc + (b.currency === "USD" ? b.total * 40 : b.total), 0);
@@ -241,28 +244,19 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
     let montevideoTotalCostoArticulos = 0;
     let montevideoTotalComisionML = 0;
     let montevideoTotalEnvios = 0;
-
     let montevideoTotalPaymentFees = 0;
+    let montevideoGananciaNeta = 0;
+
     montevideoOrders.forEach(o => {
-      const netProduct = (o.subtotal || 0) - (o.discountAmount || 0);
-      montevideoFacturadoTotal += netProduct;
-      montevideoTotalEnvios += Number(o.shippingCost || 0);
-      montevideoTotalPaymentFees += Number(o.paymentFee || 0);
-
-      (o.items || []).forEach(item => {
-        const p = store.products?.find(prod => String(prod.id) === String(item.productId));
-        const itemCost = item.costPrice || p?.precioCompra || 0;
-        montevideoTotalCostoArticulos += (Number(item.quantity) || 1) * itemCost;
-
-        const isML = (o.canal && o.canal.toLowerCase() === "mercado libre");
-        if (isML) {
-          const comm = item.comisionML !== undefined ? item.comisionML : (p?.comisionML || 0);
-          montevideoTotalComisionML += (Number(item.quantity) || 1) * comm;
-        }
-      });
+      const calc = calculateOrderFinancials(o, productLookup);
+      montevideoFacturadoTotal += calc.productSalesNet;
+      montevideoTotalCostoArticulos += calc.cmv;
+      montevideoTotalComisionML += calc.comisionML;
+      montevideoTotalPaymentFees += calc.paymentFee;
+      montevideoTotalEnvios += calc.shippingCost;
+      montevideoGananciaNeta += calc.netOperatingProfit;
     });
 
-    const montevideoGananciaNeta = Math.max(0, montevideoFacturadoTotal - montevideoTotalCostoArticulos - montevideoTotalComisionML - montevideoTotalPaymentFees);
     const montevideoComisionVentas = 0.4 * montevideoGananciaNeta;
     const montevideoTotalALiquidar = montevideoComisionVentas + montevideoTotalEnvios;
     const montevideoRetornoJuem = montevideoTotalCostoArticulos + (0.6 * montevideoGananciaNeta);
@@ -272,6 +266,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       facturadoTotal: montevideoFacturadoTotal,
       totalCostoArticulos: montevideoTotalCostoArticulos,
       totalComisionML: montevideoTotalComisionML,
+      totalPaymentFees: montevideoTotalPaymentFees,
       gananciaNeta: montevideoGananciaNeta,
       comisionVentas: montevideoComisionVentas,
       totalEnvios: montevideoTotalEnvios,
@@ -293,7 +288,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
         agreement
       }
     };
-  }, [orders, bills, store.products]);
+  }, [periodFilteredData, productLookup]);
 
   return (
     <div id="dashboard-general-finances-root" className="space-y-6">
@@ -373,7 +368,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
             </div>
             <div className="text-[10px] text-zinc-400 flex items-center gap-1">
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-              Ventas web y presenciales aprobadas
+              CMV: ${financials.cmvUYU.toLocaleString("es-UY", { maximumFractionDigits: 0 })} • Com. ML/MP: ${financials.commissionsUYU.toLocaleString("es-UY", { maximumFractionDigits: 0 })}
             </div>
           </div>
           <div className="h-10 w-10 rounded-xl bg-emerald-500/10 flex items-center justify-center text-emerald-400">
@@ -381,10 +376,10 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
           </div>
         </div>
 
-        {/* EXPENSES */}
+        {/* EXPENSES (SUPPLIER BILLS) */}
         <div className="bg-zinc-950 p-5 rounded-2xl border border-zinc-850 shadow-md flex items-center justify-between">
           <div className="space-y-1.5">
-            <div className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">Egresos por Boletas</div>
+            <div className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">Compras / Boletas</div>
             <div className="text-xl font-black text-rose-400 font-mono">
               $ {financials.expenseUYU.toLocaleString("es-UY", { minimumFractionDigits: 2 })} <span className="text-xs text-zinc-500 font-normal">UYU</span>
             </div>
@@ -395,7 +390,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
             )}
             <div className="text-[10px] text-zinc-400 flex items-center gap-1">
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-rose-400"></span>
-              Compras a proveedores registradas
+              Inversión en stock e insumos (caja: ${financials.netCashVsBillsUYU.toLocaleString("es-UY", { maximumFractionDigits: 0 })})
             </div>
           </div>
           <div className="h-10 w-10 rounded-xl bg-rose-500/10 flex items-center justify-center text-rose-400">
@@ -403,12 +398,12 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
           </div>
         </div>
 
-        {/* NET PROFIT (BALANCE) */}
+        {/* NET COMMERCIAL OPERATING PROFIT */}
         <div className={`bg-zinc-950 p-5 rounded-2xl border shadow-md flex items-center justify-between ${
           financials.netProfitUYU >= 0 ? "border-zinc-850" : "border-rose-500/30"
         }`}>
           <div className="space-y-1.5">
-            <div className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">Balance de Caja Neto</div>
+            <div className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">Ganancia Operativa Real</div>
             <div className={`text-xl font-black font-mono ${
               financials.netProfitUYU >= 0 ? "text-indigo-400" : "text-rose-400"
             }`}>
@@ -418,7 +413,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
               <span className={`inline-block h-1.5 w-1.5 rounded-full ${
                 financials.netProfitUYU >= 0 ? "bg-indigo-400" : "bg-rose-400"
               }`}></span>
-              Margen de Utilidad Consolidado
+              Ventas Netas - CMV - Comisiones ML/MP
             </div>
           </div>
           <div className={`h-10 w-10 rounded-xl flex items-center justify-center ${
@@ -431,7 +426,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
         {/* PROFIT MARGIN % */}
         <div className="bg-zinc-950 p-5 rounded-2xl border border-zinc-850 shadow-md flex items-center justify-between">
           <div className="space-y-1.5">
-            <div className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">Rentabilidad Comercial</div>
+            <div className="text-[10px] uppercase font-bold text-zinc-400 tracking-wider">Margen Comercial Real</div>
             <div className={`text-xl font-black font-mono ${
               financials.profitMargin >= 30 ? "text-emerald-400" : (financials.profitMargin > 0 ? "text-indigo-400" : "text-rose-400")
             }`}>
@@ -439,7 +434,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
             </div>
             <div className="text-[10px] text-zinc-400 flex items-center gap-1">
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-zinc-400"></span>
-              Relación Ingresos vs Gastos
+              Ganancia Operativa / Facturado
             </div>
           </div>
           <div className="h-10 w-10 rounded-xl bg-zinc-900 flex items-center justify-center text-indigo-400">
@@ -676,21 +671,13 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
                     </thead>
                     <tbody className="divide-y divide-zinc-850 text-zinc-300">
                       {branchBreakdown.montevideo.agreement.ordersList.map(o => {
-                        const netProduct = (o.subtotal || 0) - (o.discountAmount || 0);
-                        const shipping = Number(o.shippingCost || 0);
-                        let cost = 0;
-                        let comisionML = 0;
-                        (o.items || []).forEach(it => {
-                          const p = store.products?.find(x => String(x.id) === String(it.productId));
-                          cost += (Number(it.quantity) || 1) * (it.costPrice || p?.precioCompra || 0);
-                          if (o.canal && o.canal.toLowerCase() === "mercado libre") {
-                            comisionML += (Number(it.quantity) || 1) * (it.comisionML !== undefined ? it.comisionML : (p?.comisionML || 0));
-                          }
-                        });
-                        const pFee = Number(o.paymentFee || 0);
-                        const ganancia = Math.max(0, netProduct - cost - comisionML - pFee);
+                        const calc = calculateOrderFinancials(o, productLookup);
+                        const netProduct = calc.productSalesNet;
+                        const shipping = calc.shippingCost;
+                        const cost = calc.cmv;
+                        const ganancia = calc.netOperatingProfit;
                         const com40 = 0.4 * ganancia;
-                        const totalLiq = com40 + shipping;
+                        const totalLiq = calc.franquiciaTotal;
 
                         return (
                           <tr key={o.id} className="hover:bg-zinc-900/50">

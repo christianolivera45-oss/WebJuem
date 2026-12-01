@@ -1,10 +1,11 @@
-import { lazy, Suspense, useMemo, useCallback, useEffect, useRef } from "react";
+import { Suspense, useMemo, useCallback, useEffect, useRef } from "react";
 import { Sliders, Grid, List, ChevronLeft, ChevronRight, ShoppingBag } from "lucide-react";
 import { Product, ShopState, getProductAvailableStock } from "../types";
 import ProductCard from "./ProductCard";
 import { calculateRelevance, SUBCATEGORIES_MAP, SUBCATEGORY_KEYWORDS } from "../utils/searchHelpers";
+import { lazyWithRetry } from "../utils/lazyWithRetry";
 
-const StorefrontFiltersPanel = lazy(() => import("./StorefrontFiltersPanel"));
+const StorefrontFiltersPanel = lazyWithRetry(() => import("./StorefrontFiltersPanel"));
 
 interface CatalogGridViewProps {
   store: ShopState;

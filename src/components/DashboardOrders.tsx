@@ -2,6 +2,13 @@ import React, { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { ShopState, Order, Product, ProductVariant, calculateMlCommission } from "../types";
 import { normalizeText } from "../utils/shopLogic.tsx";
+import {
+  buildProductLookup,
+  calculateOrderFinancials,
+  computeComboCostFromLookup,
+  isMercadoLibreChannel,
+  resolveOrderItemUnitCost
+} from "../utils/finance";
 import { 
   Search, 
   Clock, 
@@ -199,68 +206,67 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
   const orders: Order[] = store.orders || [];
   const productsList: Product[] = store.products || [];
+  const productLookup = React.useMemo(
+    () => buildProductLookup(productsList, store.historicalProductCosts),
+    [productsList, store.historicalProductCosts]
+  );
 
-  // Formula helper to compute cost, net profit, and shipping cost for an order (factoring in ML commissions & MP gateway fees)
-  const getOrderCostAndProfit = (order: Order, products: Product[]) => {
-    let totalCost = 0;
-    let totalComisionML = 0;
-    if (order.items && order.items.length > 0) {
-      for (const item of order.items) {
-        const prod = products.find(p => String(p.id) === String(item.productId));
-        const itemCostPerUnit = prod?.precioCompra || 0;
-        totalCost += (item.quantity * itemCostPerUnit);
-
-        const isML = order.canal && order.canal.toLowerCase() === "mercado libre";
-        if (isML) {
-          const commPerUnit = item.comisionML !== undefined ? item.comisionML : (prod?.comisionML || 0);
-          totalComisionML += (item.quantity * commPerUnit);
-        }
-      }
+  // Pre-compute and memoize financial breakdowns per order to avoid recalculating on filter/search/expand
+  const orderFinancialsMap = React.useMemo(() => {
+    const map = new Map<string, ReturnType<typeof calculateOrderFinancials>>();
+    for (const o of orders) {
+      map.set(o.id, calculateOrderFinancials(o, productLookup));
     }
-    const totalPriceProducts = order.subtotal - order.discountAmount;
-    const paymentFee = Number(order.paymentFee || 0);
-    const gananciaNeta = totalPriceProducts - totalCost - totalComisionML - paymentFee;
-    return { totalCost, gananciaNeta, totalPriceProducts, totalComisionML, paymentFee };
+    return map;
+  }, [orders, productLookup]);
+
+  // Formula helper to compute cost, net profit, and branch splits via unified JUEM finance engine
+  const getOrderCostAndProfit = (order: Order, _products?: Product[]) => {
+    const b = orderFinancialsMap.get(order.id) || calculateOrderFinancials(order, productLookup);
+    return {
+      totalCost: b.cmv,
+      gananciaNeta: b.netOperatingProfit,
+      totalPriceProducts: b.productSalesNet,
+      totalComisionML: b.comisionML,
+      paymentFee: b.paymentFee,
+      missingCostItemsCount: b.missingCostItemsCount,
+      franquiciaTotal: b.franquiciaTotal,
+      juemTotal: b.juemTotal
+    };
   };
 
-  // Metrics (computed over ALL APPROVED sales)
-  const approvedOrders = orders.filter(o => o.status === "pago_aprobado");
-  
-  // REGISTROS (Approved sales count)
-  const totalApprovedCount = approvedOrders.length;
+  // Metrics (computed over ALL APPROVED sales, memoized)
+  const approvedOrders = React.useMemo(
+    () => orders.filter(o => o.status === "pago_aprobado"),
+    [orders]
+  );
 
-  // TOTAL FACTURADO (Sum of sold products price = subtotal - discountAmount)
-  const totalFacturado = approvedOrders.reduce((acc, o) => {
-    const { totalPriceProducts } = getOrderCostAndProfit(o, productsList);
-    return acc + totalPriceProducts;
-  }, 0);
-
-  // GANANCIA NETA (Sum of gananciaNeta = totalPriceProducts - productCost)
-  const totalGananciaNeta = approvedOrders.reduce((acc, o) => {
-    const { gananciaNeta } = getOrderCostAndProfit(o, productsList);
-    return acc + gananciaNeta;
-  }, 0);
-
-  // Split calculations
-  let totalFranquicia = 0;
-  let totalJuem = 0;
-
-  for (const o of approvedOrders) {
-    const { totalCost, gananciaNeta, totalPriceProducts, totalComisionML, paymentFee } = getOrderCostAndProfit(o, productsList);
-    const isMontevideo = o.depositoOrigen === "Montevideo";
-    
-    if (isMontevideo) {
-      // Montevideo (Franquicia): 40% of net profit + 100% of shipping cost
-      totalFranquicia += (0.4 * gananciaNeta) + (o.shippingCost || 0);
-      // Pinamar (JUEM): product cost + 60% of net profit
-      totalJuem += totalCost + (0.6 * gananciaNeta);
-    } else {
-      // Pinamar (JUEM): 100% of net profit + product cost + shipping cost = totalPriceProducts + shippingCost
-      // (Deduct Mercado Libre commission and Mercado Pago gateway fee from JUEM's total)
-      totalFranquicia += 0;
-      totalJuem += totalPriceProducts - totalComisionML - paymentFee + (o.shippingCost || 0);
+  const {
+    totalApprovedCount,
+    totalFacturado,
+    totalGananciaNeta,
+    totalFranquicia,
+    totalJuem
+  } = React.useMemo(() => {
+    let fact = 0;
+    let gan = 0;
+    let franq = 0;
+    let juem = 0;
+    for (const o of approvedOrders) {
+      const b = orderFinancialsMap.get(o.id) || calculateOrderFinancials(o, productLookup);
+      fact += b.productSalesNet;
+      gan += b.netOperatingProfit;
+      franq += b.franquiciaTotal;
+      juem += b.juemTotal;
     }
-  }
+    return {
+      totalApprovedCount: approvedOrders.length,
+      totalFacturado: fact,
+      totalGananciaNeta: gan,
+      totalFranquicia: franq,
+      totalJuem: juem
+    };
+  }, [approvedOrders, orderFinancialsMap, productLookup]);
 
   // MONTHLY METRICS CALCULATIONS (Selected Month & Year)
   const monthNames = [
@@ -309,39 +315,39 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     });
   }, [approvedOrders]);
 
-  const monthlyApprovedOrders = approvedOrders.filter(o => {
-    if (!o.createdAt) return false;
-    const d = new Date(o.createdAt);
-    return d.getFullYear() === selectedYear && d.getMonth() === selectedMonth;
-  });
-
-  const monthlyApprovedCount = monthlyApprovedOrders.length;
-
-  const monthlyFacturado = monthlyApprovedOrders.reduce((acc, o) => {
-    const { totalPriceProducts } = getOrderCostAndProfit(o, productsList);
-    return acc + totalPriceProducts;
-  }, 0);
-
-  const monthlyGananciaNeta = monthlyApprovedOrders.reduce((acc, o) => {
-    const { gananciaNeta } = getOrderCostAndProfit(o, productsList);
-    return acc + gananciaNeta;
-  }, 0);
-
-  let monthlyFranquicia = 0;
-  let monthlyJuem = 0;
-
-  for (const o of monthlyApprovedOrders) {
-    const { totalCost, gananciaNeta, totalPriceProducts, totalComisionML, paymentFee } = getOrderCostAndProfit(o, productsList);
-    const isMontevideo = o.depositoOrigen === "Montevideo";
-    
-    if (isMontevideo) {
-      monthlyFranquicia += (0.4 * gananciaNeta) + (o.shippingCost || 0);
-      monthlyJuem += totalCost + (0.6 * gananciaNeta);
-    } else {
-      monthlyFranquicia += 0;
-      monthlyJuem += totalPriceProducts - totalComisionML - paymentFee + (o.shippingCost || 0);
+  const {
+    monthlyApprovedOrders,
+    monthlyApprovedCount,
+    monthlyFacturado,
+    monthlyGananciaNeta,
+    monthlyFranquicia,
+    monthlyJuem
+  } = React.useMemo(() => {
+    const filtered = approvedOrders.filter(o => {
+      if (!o.createdAt) return false;
+      const d = new Date(o.createdAt);
+      return d.getFullYear() === selectedYear && d.getMonth() === selectedMonth;
+    });
+    let fact = 0;
+    let gan = 0;
+    let franq = 0;
+    let juem = 0;
+    for (const o of filtered) {
+      const b = orderFinancialsMap.get(o.id) || calculateOrderFinancials(o, productLookup);
+      fact += b.productSalesNet;
+      gan += b.netOperatingProfit;
+      franq += b.franquiciaTotal;
+      juem += b.juemTotal;
     }
-  }
+    return {
+      monthlyApprovedOrders: filtered,
+      monthlyApprovedCount: filtered.length,
+      monthlyFacturado: fact,
+      monthlyGananciaNeta: gan,
+      monthlyFranquicia: franq,
+      monthlyJuem: juem
+    };
+  }, [approvedOrders, selectedYear, selectedMonth, orderFinancialsMap, productLookup]);
 
   // Human-readable status badges
   const getStatusLabelAndStyle = (status: string) => {
@@ -500,13 +506,20 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
   // Add suggestion to transaction cart
   const handleAddProductToSale = (item: any) => {
-    const isML = newSaleCanal && newSaleCanal.toLowerCase() === "mercado libre";
+    const isML = isMercadoLibreChannel(newSaleCanal);
     const initialPrice = (isML && item.product.precioVentaML) ? item.product.precioVentaML : item.price;
     const ratePct = item.product.comisionMLPorcentaje;
     const fixedFee = item.product.costoFijoML !== undefined && item.product.costoFijoML !== null ? Number(item.product.costoFijoML) : 15;
-    const initialComisionML = (isML && ratePct && Number(ratePct) > 0)
-      ? calculateMlCommission(initialPrice, Number(ratePct), fixedFee)
-      : (item.product.comisionML || 0);
+    const initialComisionML = isML
+      ? ((ratePct && Number(ratePct) > 0)
+          ? calculateMlCommission(initialPrice, Number(ratePct), fixedFee)
+          : (item.product.comisionML || 0))
+      : 0;
+    const resolvedUnitCost = Number(item.cost) > 0
+      ? Number(item.cost)
+      : (item.product.isCombo && item.product.comboComponents?.length
+          ? computeComboCostFromLookup(item.product.comboComponents, productLookup)
+          : 0);
 
     const isAlreadyAdded = newSaleItems.some(
       i => i.productId === item.product.id && 
@@ -534,7 +547,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
           sizeSelected: item.variant?.size || undefined,
           colorSelected: item.variant?.color || undefined,
           unitPrice: initialPrice,
-          costPrice: item.cost, // kept for preview calculation
+          costPrice: resolvedUnitCost, // kept for preview calculation
           comisionML: initialComisionML,
           comisionMLPorcentaje: ratePct && Number(ratePct) > 0 ? ratePct : "",
           costoFijoML: fixedFee,
@@ -664,8 +677,10 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
       setNewSaleDate(order.createdAt.split("T")[0]);
     }
 
+    const orderIsML = isMercadoLibreChannel(order.canal);
     const prefilledItems = (order.items || []).map(i => {
       const prod = productsList.find(p => String(p.id) === String(i.productId));
+      const costInfo = resolveOrderItemUnitCost(i, productLookup);
       return {
         productId: i.productId,
         variantId: i.variantId,
@@ -676,8 +691,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
         unitPrice: i.unitPrice,
         totalPrice: i.totalPrice,
         quantity: i.quantity,
-        costPrice: i.costPrice || (prod ? prod.precioCompra : 0) || 0,
-        comisionML: i.comisionML !== undefined ? i.comisionML : (prod ? (prod.comisionML || 0) : 0),
+        costPrice: costInfo.unitCost,
+        comisionML: orderIsML ? (i.comisionML !== undefined ? i.comisionML : (prod ? (prod.comisionML || 0) : 0)) : 0,
         comisionMLPorcentaje: prod?.comisionMLPorcentaje && Number(prod.comisionMLPorcentaje) > 0 ? prod.comisionMLPorcentaje : "",
         costoFijoML: prod?.costoFijoML !== undefined && prod?.costoFijoML !== null ? Number(prod.costoFijoML) : 15,
         promoDiscountPct: ""
@@ -1511,13 +1526,9 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                   const statusInfo = getStatusLabelAndStyle(order.status);
                   
                   // Math breakdowns
-                  const { totalCost, gananciaNeta, totalPriceProducts, totalComisionML, paymentFee } = getOrderCostAndProfit(order, productsList);
-                  const isML = (order.canal || "").toLowerCase().trim() === "mercado libre";
+                  const { totalCost, gananciaNeta, totalPriceProducts, totalComisionML, missingCostItemsCount, franquiciaTotal: rowFran, juemTotal: rowJuem } = getOrderCostAndProfit(order, productsList);
+                  const isML = isMercadoLibreChannel(order.canal);
                   const mlNetTotal = isML ? (totalPriceProducts - totalComisionML + (order.shippingCost || 0)) : null;
-                  const isMvd = (order.depositoOrigen || "Pinamar") === "Montevideo";
-                  
-                  const rowFran = isMvd ? ((0.4 * gananciaNeta) + (order.shippingCost || 0)) : 0;
-                  const rowJuem = isMvd ? (totalCost + (0.6 * gananciaNeta)) : (totalPriceProducts - totalComisionML - paymentFee + (order.shippingCost || 0));
 
                   const itemsCount = order.items?.reduce((acc, it) => acc + (it.quantity || 1), 0) || 0;
 
@@ -1618,7 +1629,15 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
                         {/* COSTO PROD. */}
                         <td className="p-4 text-right font-mono text-xs text-zinc-400 font-semibold">
-                          $ {totalCost.toLocaleString("es-AR")}
+                          <div>$ {totalCost.toLocaleString("es-AR")}</div>
+                          {missingCostItemsCount > 0 && (
+                            <span
+                              className="inline-block mt-1 px-1.5 py-0.5 text-[8px] font-sans font-black uppercase rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                              title="Hay artículos históricos cuyo costo unitario no estaba registrado en el sistema y requiere conciliación manual."
+                            >
+                              Conciliar costo
+                            </span>
+                          )}
                         </td>
 
                         {/* GANANCIA NETA */}
@@ -1728,8 +1747,10 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                 <div className="space-y-2 max-h-64 overflow-y-auto pr-2">
                                   {order.items && order.items.map((item, idx) => {
                                     const p = productsList.find(x => String(x.id) === String(item.productId));
-                                    const c = p?.precioCompra || 0;
-                                    const itemComUnit = isML ? Number(item.comisionML !== undefined ? item.comisionML : (p?.comisionML || 0)) : 0;
+                                    const hist = item.productId ? productLookup.get(String(item.productId)) : undefined;
+                                    const costInfo = resolveOrderItemUnitCost(item, productLookup);
+                                    const c = costInfo.unitCost;
+                                    const itemComUnit = isML ? Number(item.comisionML !== undefined ? item.comisionML : (p?.comisionML ?? hist?.comisionML ?? 0)) : 0;
                                     const itemComTotal = itemComUnit * (item.quantity || 1);
                                     const listML = Number(p?.precioVentaML || 0);
                                     const hasPromoML = isML && listML > 0 && Math.abs(item.unitPrice - listML) > 0.01;
@@ -1757,6 +1778,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                                 Cargo ML: -$ {formatUYU(itemComTotal)}{item.quantity > 1 ? ` ($${formatUYU(itemComUnit)}/u)` : ""}
                                               </span>
                                             )}
+                                            {costInfo.isMissingCost && (
+                                              <span className="bg-amber-500/15 text-amber-300 px-1.5 py-0.5 rounded border border-amber-500/30 font-sans">
+                                                Pendiente de conciliación (sin costo histórico)
+                                              </span>
+                                            )}
                                           </div>
                                         </div>
                                         <div className="text-right shrink-0 w-full sm:w-auto flex sm:flex-col justify-between items-center sm:items-end border-t sm:border-0 pt-2 sm:pt-0 border-zinc-850">
@@ -1764,7 +1790,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                             $ {formatUYU(item.totalPrice)} P. Venta
                                           </p>
                                           <p className="text-[10px] font-mono text-zinc-500 font-bold mt-0.5">
-                                            Costo: $ {formatUYU(c * item.quantity)}
+                                            {costInfo.isMissingCost ? "Costo: Pendiente ($ 0)" : `Costo: $ ${formatUYU(c * item.quantity)}`}
                                           </p>
                                         </div>
                                       </div>

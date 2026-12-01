@@ -407,6 +407,17 @@ export interface ShopState {
   shippingOrigins?: ShippingOrigin[];
   stockTransfers?: StockTransfer[];
   stockAdjustments?: StockAdjustment[];
+  historicalProductCosts?: Record<string, {
+    id: string;
+    name: string;
+    codigo?: string;
+    precioCompra?: number;
+    comisionML?: number;
+    is3D?: boolean;
+    isCombo?: boolean;
+    comboComponents?: ComboComponent[];
+    active?: boolean;
+  }>;
   isAdminScope?: boolean;
   stateVersion?: string;
 }

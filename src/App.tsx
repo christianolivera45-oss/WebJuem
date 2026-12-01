@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback, useRef, lazy, Suspense } from "react";
+import { useState, useEffect, useMemo, useCallback, useRef, Suspense } from "react";
 import {
   Search,
   ShoppingBag,
@@ -25,26 +25,29 @@ import {
   getComboDynamicStocks,
   recalculateComboStocks
 } from "./utils/storefrontHelpers";
+import { lazyWithRetry } from "./utils/lazyWithRetry";
+import ErrorBoundary from "./components/ErrorBoundary";
 
-const ProductDetails = lazy(() => import("./components/ProductDetails"));
-const CartDrawer = lazy(() => import("./components/CartDrawer"));
-const Checkout = lazy(() => import("./components/Checkout"));
-const A11yAssistant = lazy(() => import("./components/A11yAssistant"));
-const AddToCartModal = lazy(() => import("./components/AddToCartModal"));
-const AdminWorkspace = lazy(() => import("./components/AdminWorkspace"));
-const AdminLoginModal = lazy(() => import("./components/AdminLoginModal"));
-const MobileMenuDrawer = lazy(() => import("./components/MobileMenuDrawer"));
-const DeliveryMapModal = lazy(() => import("./components/DeliveryMapModal"));
-const HeaderSearchSuggestions = lazy(() => import("./components/HeaderSearchSuggestions"));
-const WhatsAppWidget = lazy(() => import("./components/WhatsAppWidget"));
-const CatalogGridView = lazy(() => import("./components/CatalogGridView"));
-const StorefrontFooter = lazy(() => import("./components/StorefrontFooter"));
-const AdminHeaderControls = lazy(() => import("./components/AdminHeaderControls"));
+const ProductDetails = lazyWithRetry(() => import("./components/ProductDetails"));
+const CartDrawer = lazyWithRetry(() => import("./components/CartDrawer"));
+const Checkout = lazyWithRetry(() => import("./components/Checkout"));
+const A11yAssistant = lazyWithRetry(() => import("./components/A11yAssistant"));
+const AddToCartModal = lazyWithRetry(() => import("./components/AddToCartModal"));
+const AdminWorkspace = lazyWithRetry(() => import("./components/AdminWorkspace"));
+const AdminLoginModal = lazyWithRetry(() => import("./components/AdminLoginModal"));
+const MobileMenuDrawer = lazyWithRetry(() => import("./components/MobileMenuDrawer"));
+const DeliveryMapModal = lazyWithRetry(() => import("./components/DeliveryMapModal"));
+const HeaderSearchSuggestions = lazyWithRetry(() => import("./components/HeaderSearchSuggestions"));
+const WhatsAppWidget = lazyWithRetry(() => import("./components/WhatsAppWidget"));
+const CatalogGridView = lazyWithRetry(() => import("./components/CatalogGridView"));
+const StorefrontFooter = lazyWithRetry(() => import("./components/StorefrontFooter"));
+const AdminHeaderControls = lazyWithRetry(() => import("./components/AdminHeaderControls"));
 
 export default function App() {
   const [store, setStoreRaw] = useState<ShopState>(() => {
     let cachedTheme: string | undefined = undefined;
     let initialFromWindow: any = null;
+    let initialFromAdminStorage: any = null;
     let initialFromStorage: any = null;
 
     if (typeof window !== "undefined") {
@@ -55,6 +58,15 @@ export default function App() {
       } catch {}
       try {
         cachedTheme = localStorage.getItem("juem_active_theme") || undefined;
+        const adminTok = localStorage.getItem("apex_admin_token");
+        const loginTime = localStorage.getItem("apex_admin_login_time");
+        const isTokExpired = !!(loginTime && Date.now() - Number(loginTime) > 3600000);
+        if (adminTok && !isTokExpired) {
+          const adminStored = sessionStorage.getItem("juem_admin_store_cache_v1");
+          if (adminStored) {
+            initialFromAdminStorage = JSON.parse(adminStored);
+          }
+        }
         const stored = localStorage.getItem("juem_store_cache_v1");
         if (stored) {
           initialFromStorage = JSON.parse(stored);
@@ -62,8 +74,9 @@ export default function App() {
       } catch {}
     }
 
-    const baseState = initialFromWindow || initialFromStorage || {};
+    const baseState = initialFromAdminStorage || initialFromWindow || initialFromStorage || {};
     return {
+      ...baseState,
       products: baseState.products || [],
       categories: baseState.categories || ["Ropa", "Artículos electrónicos", "Accesorios", "Hogar"],
       dbCategories: baseState.dbCategories || [
@@ -108,18 +121,39 @@ export default function App() {
 
   const [loading, setLoading] = useState(() => {
     if (typeof window !== "undefined") {
-      if ((window as any).__INITIAL_STORE__ || localStorage.getItem("juem_store_cache_v1")) {
-        return false;
-      }
+      try {
+        if (
+          (window as any).__INITIAL_STORE__?.products?.length ||
+          sessionStorage.getItem("juem_admin_store_cache_v1") ||
+          localStorage.getItem("juem_store_cache_v1")
+        ) {
+          return false;
+        }
+      } catch {}
     }
     return true;
   });
-  const [showSplash, setShowSplash] = useState(() => !isAuditBot);
+  const [showSplash, setShowSplash] = useState(() => {
+    if (isAuditBot) return false;
+    if (typeof window !== "undefined") {
+      try {
+        if (
+          (window as any).__INITIAL_STORE__?.products?.length ||
+          sessionStorage.getItem("juem_admin_store_cache_v1") ||
+          localStorage.getItem("juem_store_cache_v1")
+        ) {
+          return false;
+        }
+      } catch {}
+    }
+    return true;
+  });
   const [mountDeferredWidgets, setMountDeferredWidgets] = useState(false);
   const [a11yInitialOpen, setA11yInitialOpen] = useState(false);
   const [splashProgress, setSplashProgress] = useState(15);
   const [syncStatus, setSyncStatus] = useState<"synced" | "syncing" | "error">("synced");
   const hasFullStoreRef = useRef(false);
+  const inflightStoreFetchRef = useRef<{ key: string; promise: Promise<ShopState | null> } | null>(null);
 
   const initialParsedRoute = (() => {
     if (typeof window === "undefined") {
@@ -608,6 +642,7 @@ export default function App() {
     try {
       localStorage.removeItem("apex_admin_token");
       localStorage.removeItem("apex_admin_login_time");
+      sessionStorage.removeItem("juem_admin_store_cache_v1");
     } catch {}
     setActiveTab("storefront");
     window.history.pushState(null, "", "/");
@@ -677,7 +712,8 @@ export default function App() {
         window.addEventListener("load", scheduleBgSync, { once: true });
       }
     } else {
-      fetchStoreData(false, validInitialToken || undefined);
+      const hasCachedProducts = Array.isArray(store.products) && store.products.length > 0;
+      fetchStoreData(hasCachedProducts, validInitialToken || undefined);
     }
 
     if (!validInitialToken && (initialToken || isExpired)) {
@@ -1063,108 +1099,138 @@ export default function App() {
   };
 
   const fetchStoreData = async (isSilent: boolean = false, explicitToken?: string): Promise<ShopState | null> => {
-    try {
-      if (!isSilent) setLoading(true);
-      let activeToken = explicitToken !== undefined ? explicitToken : authToken;
-      if (explicitToken === undefined && !activeToken) {
-        try {
-          activeToken = localStorage.getItem("apex_admin_token");
-        } catch {}
-      }
-      const res = await fetch(
-        "/api/store",
-        activeToken ? { headers: { Authorization: `Bearer ${activeToken}` } } : undefined
-      );
-      if (!res.ok) throw new Error("No se pudo obtener la configuración de la tienda");
-      const contentType = res.headers.get("content-type");
-      if (!contentType || !contentType.includes("application/json")) {
-        throw new Error("Respuesta del servidor no es JSON válida");
-      }
-      const data = (await res.json()) as ShopState;
-      if (data && data.products) {
-        data.products = recalculateComboStocks(data.products);
-      }
-      if (data && data.settings) {
-        if (!data.settings.logoImageUrl || data.settings.logoImageUrl.trim() === "" || data.settings.logoType !== "image") {
-          data.settings.logoImageUrl =
-            "https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png";
-          data.settings.logoType = "image";
-          data.settings.logoText = "JUEM";
-        }
-        data.settings = { ...STOREFRONT_DEFAULT_SETTINGS, ...data.settings };
-        if (data.settings.activeTheme) {
-          try {
-            localStorage.setItem("juem_active_theme", data.settings.activeTheme);
-          } catch {}
-        }
-      }
+    let activeToken = explicitToken !== undefined ? explicitToken : authToken;
+    if (explicitToken === undefined && !activeToken) {
       try {
-        const publicCacheProducts = (data.products || []).map((p: any) => {
-          const {
-            precioCompra,
-            precioCon40,
-            comisionML,
-            comisionMP,
-            precioVentaML,
-            stockPinamar,
-            stockMontevideo,
-            calcWebPriceFromML,
-            ...rest
-          } = p;
-          if (Array.isArray(rest.variants)) {
-            rest.variants = rest.variants.map((v: any) => {
-              const { stockPinamar: _vp, stockMontevideo: _vm, ...cleanVar } = v;
-              return cleanVar;
-            });
-          }
-          return rest;
-        });
-        localStorage.setItem(
-          "juem_store_cache_v1",
-          JSON.stringify({
-            categories: data.categories,
-            dbCategories: data.dbCategories,
-            dbSubcategories: data.dbSubcategories,
-            settings: data.settings,
-            coupons: data.coupons,
-            products: publicCacheProducts
-          })
-        );
+        activeToken = localStorage.getItem("apex_admin_token");
       } catch {}
-      hasFullStoreRef.current = true;
-      setStore(data);
+    }
+    const fetchKey = activeToken ? `admin:${activeToken}` : "public";
 
-      if (!isSilent) {
-        parseRoute(data.dbCategories, data.products);
+    if (inflightStoreFetchRef.current && inflightStoreFetchRef.current.key === fetchKey) {
+      return inflightStoreFetchRef.current.promise;
+    }
 
-        const currentPath = window.location.pathname.toLowerCase().replace(/\/$/, "");
-        const segments = currentPath.split("/").filter(Boolean);
-        let prodId: string | null = null;
-        if (segments[0] === "producto" && segments[1]) {
-          prodId = segments[1];
-        } else {
-          const urlParams = new URLSearchParams(window.location.search);
-          prodId = urlParams.get("product");
+    const requestPromise = (async (): Promise<ShopState | null> => {
+      try {
+        if (!isSilent) setLoading(true);
+        const res = await fetch(
+          "/api/store",
+          activeToken ? { headers: { Authorization: `Bearer ${activeToken}` } } : undefined
+        );
+        if (!res.ok) throw new Error("No se pudo obtener la configuración de la tienda");
+        const contentType = res.headers.get("content-type");
+        if (!contentType || !contentType.includes("application/json")) {
+          throw new Error("Respuesta del servidor no es JSON válida");
         }
-        if (prodId && data.products) {
-          const prod = data.products.find((p) => String(p.id) === String(prodId));
-          if (prod) {
-            setSelectedProduct(prod);
+        const data = (await res.json()) as ShopState;
+        if (data && data.products) {
+          data.products = recalculateComboStocks(data.products);
+        }
+        if (data && data.settings) {
+          if (!data.settings.logoImageUrl || data.settings.logoImageUrl.trim() === "" || data.settings.logoType !== "image") {
+            data.settings.logoImageUrl =
+              "https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png";
+            data.settings.logoType = "image";
+            data.settings.logoText = "JUEM";
+          }
+          data.settings = { ...STOREFRONT_DEFAULT_SETTINGS, ...data.settings };
+          if (data.settings.activeTheme) {
+            try {
+              localStorage.setItem("juem_active_theme", data.settings.activeTheme);
+            } catch {}
           }
         }
+        try {
+          if ((data as any).isAdminScope && activeToken) {
+            const compactOrders = Array.isArray(data.orders)
+              ? data.orders.map((o: any) => {
+                  const { paymentDetails: _pd, ...restOrder } = o;
+                  return restOrder;
+                })
+              : data.orders;
+            sessionStorage.setItem(
+              "juem_admin_store_cache_v1",
+              JSON.stringify({
+                ...data,
+                orders: compactOrders,
+                isAdminScope: true
+              })
+            );
+          }
+          const publicCacheProducts = (data.products || []).map((p: any) => {
+            const {
+              precioCompra,
+              precioCon40,
+              comisionML,
+              comisionMP,
+              precioVentaML,
+              stockPinamar,
+              stockMontevideo,
+              calcWebPriceFromML,
+              ...rest
+            } = p;
+            if (Array.isArray(rest.variants)) {
+              rest.variants = rest.variants.map((v: any) => {
+                const { stockPinamar: _vp, stockMontevideo: _vm, ...cleanVar } = v;
+                return cleanVar;
+              });
+            }
+            return rest;
+          });
+          localStorage.setItem(
+            "juem_store_cache_v1",
+            JSON.stringify({
+              categories: data.categories,
+              dbCategories: data.dbCategories,
+              dbSubcategories: data.dbSubcategories,
+              settings: data.settings,
+              coupons: data.coupons,
+              products: publicCacheProducts
+            })
+          );
+        } catch {}
+        hasFullStoreRef.current = true;
+        setStore(data);
+
+        if (!isSilent) {
+          parseRoute(data.dbCategories, data.products);
+
+          const currentPath = window.location.pathname.toLowerCase().replace(/\/$/, "");
+          const segments = currentPath.split("/").filter(Boolean);
+          let prodId: string | null = null;
+          if (segments[0] === "producto" && segments[1]) {
+            prodId = segments[1];
+          } else {
+            const urlParams = new URLSearchParams(window.location.search);
+            prodId = urlParams.get("product");
+          }
+          if (prodId && data.products) {
+            const prod = data.products.find((p) => String(p.id) === String(prodId));
+            if (prod) {
+              setSelectedProduct(prod);
+            }
+          }
+        }
+        return data;
+      } catch (err: any) {
+        if (!isSilent) {
+          console.error("Error al sincronizar datos de la tienda:", err);
+          setSyncStatus("error");
+        } else {
+          console.warn("Reintento silencioso de sincronización:", err);
+        }
+        return null;
+      } finally {
+        if (inflightStoreFetchRef.current?.promise === requestPromise) {
+          inflightStoreFetchRef.current = null;
+        }
+        if (!isSilent) setLoading(false);
       }
-      return data;
-    } catch (err: any) {
-      if (!isSilent) {
-        console.error("Error al sincronizar datos de la tienda:", err);
-        setSyncStatus("error");
-      } else {
-        console.warn("Reintento silencioso de sincronización:", err);
-      }
-      return null;
-    } finally {
-      if (!isSilent) setLoading(false);
-    }
+    })();
+
+    inflightStoreFetchRef.current = { key: fetchKey, promise: requestPromise };
+    return requestPromise;
   };
 
   const saveCartToLocalStorage = (newCart: CartItem[]) => {
@@ -1290,8 +1356,9 @@ export default function App() {
   const { promoBg, promoText } = getAccessiblePromoColors(store.settings);
 
   return (
-    <Suspense fallback={null}>
-      <div id="app" className={`min-h-screen flex flex-col font-sans ${isChristmasTheme ? "theme-navidad" : ""} bg-[#050B1A] text-[#F4EAD7]`}>
+    <ErrorBoundary fallbackTitle="Ocurrió un error al cargar la aplicación">
+      <Suspense fallback={null}>
+        <div id="app" className={`min-h-screen flex flex-col font-sans ${isChristmasTheme ? "theme-navidad" : ""} bg-[#050B1A] text-[#F4EAD7]`}>
         {isChristmasTheme && (
           <div className="snow-container" aria-hidden="true">
             {[...Array(14)].map((_, i) => (
@@ -1984,34 +2051,36 @@ export default function App() {
         )}
 
         {(activeTab === "admin" || Boolean(authToken)) && (
-          <Suspense
-            fallback={
-              activeTab === "admin" ? (
-                <div className="min-h-[60vh] flex items-center justify-center">
-                  <div className="w-8 h-8 border-2 border-[#D4A55A] border-t-transparent rounded-full animate-spin" />
-                </div>
-              ) : null
-            }
-          >
-            <AdminWorkspace
-              store={store}
-              setStore={setStore}
-              displayProducts={displayProducts}
-              authToken={authToken}
-              setAuthToken={setAuthToken}
-              activeTab={activeTab}
-              setActiveTab={setActiveTab}
-              adminSection={adminSection}
-              setAdminSection={setAdminSection}
-              fetchStoreData={fetchStoreData}
-              showAdminToast={showAdminToast}
-              onLogout={handleLogout}
-              navigateToProductRoute={navigateToProductRoute}
-              syncStatus={syncStatus}
-              setSyncStatus={setSyncStatus}
-              onEditingActiveThemeChange={setAdminPreviewTheme}
-            />
-          </Suspense>
+          <ErrorBoundary fallbackTitle="No se pudo cargar el panel de administración">
+            <Suspense
+              fallback={
+                activeTab === "admin" ? (
+                  <div className="min-h-[60vh] flex items-center justify-center">
+                    <div className="w-8 h-8 border-2 border-[#D4A55A] border-t-transparent rounded-full animate-spin" />
+                  </div>
+                ) : null
+              }
+            >
+              <AdminWorkspace
+                store={store}
+                setStore={setStore}
+                displayProducts={displayProducts}
+                authToken={authToken}
+                setAuthToken={setAuthToken}
+                activeTab={activeTab}
+                setActiveTab={setActiveTab}
+                adminSection={adminSection}
+                setAdminSection={setAdminSection}
+                fetchStoreData={fetchStoreData}
+                showAdminToast={showAdminToast}
+                onLogout={handleLogout}
+                navigateToProductRoute={navigateToProductRoute}
+                syncStatus={syncStatus}
+                setSyncStatus={setSyncStatus}
+                onEditingActiveThemeChange={setAdminPreviewTheme}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {isDeliveryMapOpen && (
@@ -2224,6 +2293,7 @@ export default function App() {
           </div>
         )}
       </div>
-    </Suspense>
+      </Suspense>
+    </ErrorBoundary>
   );
 }

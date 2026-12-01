@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState, type FormEvent } from "react";
+import { Suspense, useEffect, useMemo, useState, type FormEvent } from "react";
 import { AlertCircle, AlertTriangle, ArrowLeftRight, ArrowRight, Box, Check, CheckCircle2, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Clock, Copy, Cpu, CreditCard, Database, DollarSign, Edit, Edit3, ExternalLink, Eye, EyeOff, Facebook, FileText, Flame, FolderOpen, Gift, Globe, Grid, GripVertical, History, Image, Info, Layout, List, Loader2, Lock, Mail, MapPin, Maximize2, Menu, MessageCircle, Minimize2, Minus, Package, Palette, Percent, Phone, Plus, Printer, Receipt, RefreshCw, RotateCcw, Ruler, Save, Scale, Search, Send, Shield, ShieldCheck, ShoppingBag as CartIcon, ShoppingCart, Sliders, Smartphone, Sparkles, Star, Sun, Tag, Target, Trash2, TrendingDown, TrendingUp, Truck, Type, Upload, X } from "lucide-react";
 import { ICON_LABELS, THEME_PRESETS, generateSlug, getCategoryIcon, getProductSizeChartData, normalizeText } from "../utils/shopLogic.tsx";
 import { AnimatePresence, motion } from "motion/react";
@@ -6,6 +6,7 @@ import CommaSeparatedInput from "../components/CommaSeparatedInput";
 import { createPortal } from "react-dom";
 import { AdminTask, Category, Coupon, Product, ProductVariant, Shipping, ShippingOrigin, SiteSettings, StockAdjustment, StockTransfer, Subcategory, calculateMlCommission, getVariantGalleryImages, is3DProduct, withNormalizedVariantGallery } from "../types";
 import { validateGtin } from "../utils/googleSeo";
+import { lazyWithRetry } from "../utils/lazyWithRetry";
 
 interface StockReasonOption {
   id: string;
@@ -118,21 +119,96 @@ async function fetchImagesAsBase64(urls: string[]): Promise<Record<string, strin
   return {};
 }
 
-const SecurityPanel = lazy(() => import("./SecurityPanel"));
-const DashboardGeneral = lazy(() => import("./DashboardGeneral").then(m => ({ default: m.DashboardGeneral })));
-const DashboardOrders = lazy(() => import("./DashboardOrders").then(m => ({ default: m.DashboardOrders })));
-const DashboardBills = lazy(() => import("./DashboardBills").then(m => ({ default: m.DashboardBills })));
-const DashboardResumenGeneral = lazy(() => import("./DashboardResumenGeneral").then(m => ({ default: m.DashboardResumenGeneral })));
-const DashboardShippings = lazy(() => import("./DashboardShippings").then(m => ({ default: m.DashboardShippings })));
-const DashboardTasks = lazy(() => import("./DashboardTasks").then(m => ({ default: m.DashboardTasks })));
-const DashboardPlanning = lazy(() => import("./DashboardPlanning").then(m => ({ default: m.DashboardPlanning })));
-const Dashboard3DCalculator = lazy(() => import("./Dashboard3DCalculator").then(m => ({ default: m.Dashboard3DCalculator })));
-const DashboardTraceability = lazy(() => import("./DashboardTraceability").then(m => ({ default: m.DashboardTraceability })));
-const ImageGalleryEditor = lazy(() => import("./ImageGalleryEditor"));
-const CloudinaryExplorer = lazy(() => import("./CloudinaryExplorer"));
-const VariantGalleryManager = lazy(() => import("./VariantGalleryManager"));
-const CardRotationImagesSelector = lazy(() => import("./CardRotationImagesSelector"));
-const ComboComponentsBuilder = lazy(() => import("./ComboComponentsBuilder"));
+const SecurityPanel = lazyWithRetry(() => import("./SecurityPanel"));
+const DashboardGeneral = lazyWithRetry(() => import("./DashboardGeneral").then(m => ({ default: m.DashboardGeneral })));
+const DashboardOrders = lazyWithRetry(() => import("./DashboardOrders").then(m => ({ default: m.DashboardOrders })));
+const DashboardBills = lazyWithRetry(() => import("./DashboardBills").then(m => ({ default: m.DashboardBills })));
+const DashboardResumenGeneral = lazyWithRetry(() => import("./DashboardResumenGeneral").then(m => ({ default: m.DashboardResumenGeneral })));
+const DashboardShippings = lazyWithRetry(() => import("./DashboardShippings").then(m => ({ default: m.DashboardShippings })));
+const DashboardTasks = lazyWithRetry(() => import("./DashboardTasks").then(m => ({ default: m.DashboardTasks })));
+const DashboardPlanning = lazyWithRetry(() => import("./DashboardPlanning").then(m => ({ default: m.DashboardPlanning })));
+const Dashboard3DCalculator = lazyWithRetry(() => import("./Dashboard3DCalculator").then(m => ({ default: m.Dashboard3DCalculator })));
+const DashboardTraceability = lazyWithRetry(() => import("./DashboardTraceability").then(m => ({ default: m.DashboardTraceability })));
+const ImageGalleryEditor = lazyWithRetry(() => import("./ImageGalleryEditor"));
+const CloudinaryExplorer = lazyWithRetry(() => import("./CloudinaryExplorer"));
+const VariantGalleryManager = lazyWithRetry(() => import("./VariantGalleryManager"));
+const CardRotationImagesSelector = lazyWithRetry(() => import("./CardRotationImagesSelector"));
+const ComboComponentsBuilder = lazyWithRetry(() => import("./ComboComponentsBuilder"));
+
+function getStockItemMarginInfo(item: any) {
+  const cost = Number(item.precioCompra) || 0;
+  const price = Number(item.price) || 0;
+  const profit = price - cost;
+  const marginPct = price > 0 ? (profit / price) * 100 : 0;
+  const markupPct = cost > 0 ? (profit / cost) * 100 : 0;
+
+  const priceML = Number(item.precioVentaML) || 0;
+  const commML = Number(item.comisionML) || 0;
+  const profitML = priceML - cost - commML;
+  const marginMLPct = priceML > 0 ? (profitML / priceML) * 100 : 0;
+
+  const priceWeb = Number(item.precioWeb) || price;
+  const commMP = (item.comisionMP !== undefined && item.comisionMP !== null) ? Number(item.comisionMP) : Number((priceWeb * 0.12).toFixed(2));
+  const profitWeb = priceWeb - cost - commMP;
+  const marginWebPct = priceWeb > 0 ? (profitWeb / priceWeb) * 100 : 0;
+
+  let status: 'noCost' | 'loss' | 'low' | 'optimal' | 'high' | 'flexible' = 'optimal';
+  let label = '🟢 Margen Óptimo';
+  let badgeClass = 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+  let recommendation = 'Estructura de precio equilibrada y ganancia saludable.';
+
+  if (cost <= 0) {
+    status = 'noCost';
+    label = '❓ Sin Costo';
+    badgeClass = 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 border-slate-300 dark:border-zinc-700';
+    recommendation = 'Ingresa el costo de compra para calcular la ganancia y margen real.';
+  } else if (profit < 0) {
+    status = 'loss';
+    label = '🚨 A Pérdida';
+    badgeClass = 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30 font-extrabold';
+    recommendation = '¡Alerta! Estás vendiendo por debajo del costo. Subir precio de venta urgentemente.';
+  } else if (marginPct < 20) {
+    status = 'low';
+    label = '⚠️ Margen Ajustado';
+    badgeClass = 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30';
+    recommendation = 'Ganancia muy ajustada (<20%). Se sugiere subir el precio o renegociar el costo.';
+  } else if (marginPct >= 20 && marginPct < 50) {
+    status = 'optimal';
+    label = '🟢 Margen Óptimo';
+    badgeClass = 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+    recommendation = 'Margen equilibrado y ganancia muy adecuada (20%-50%).';
+  } else if (marginPct >= 50 && marginPct < 65) {
+    status = 'high';
+    label = '💎 Excelente Margen';
+    badgeClass = 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/30';
+    recommendation = 'Alta rentabilidad (>50%). Gran margen de ganancia.';
+  } else {
+    status = 'flexible';
+    label = '💡 Margen Holgado (Se puede bajar)';
+    badgeClass = 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30';
+    recommendation = 'Margen muy alto (>65%). Si sientes que está caro para vender rápido, tienes amplio margen para bajar el precio o dar ofertas sin perder rentabilidad.';
+  }
+
+  return {
+    cost,
+    price,
+    profit,
+    marginPct,
+    markupPct,
+    priceML,
+    commML,
+    profitML,
+    marginMLPct,
+    priceWeb,
+    commMP,
+    profitWeb,
+    marginWebPct,
+    status,
+    label,
+    badgeClass,
+    recommendation
+  };
+}
 
 export interface AdminConsoleProps {
   ctx: Record<string, any>;
@@ -427,6 +503,251 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
   useEffect(() => {
     setExpandedEditVariantIdx(null);
   }, [editingProduct?.id]);
+
+  const memoizedStockItems = useMemo(() => {
+    if (adminSection !== "stock") return [];
+    const list: any[] = [];
+    (store.products || []).filter((p: any) => p.active !== false).forEach((product: any) => {
+      const hasVariants = product.variants && product.variants.length > 0;
+      if (hasVariants) {
+        product.variants.forEach((variant: any) => {
+          list.push({
+            id: `${product.id}-${variant.id || variant.sku}`,
+            productId: product.id,
+            variantId: variant.id,
+            sku: variant.sku || product.codigo || "SIN-SKU",
+            name: product.name,
+            variantName: `${variant.size} / ${variant.color}`,
+            imageUrl: variant.imageUrl || product.imageUrl,
+            precioCompra: product.precioCompra || 0,
+            price: variant.price || product.price,
+            precioVentaML: product.precioVentaML || 0,
+            comisionML: product.comisionML || 0,
+            precioWeb: product.precioWeb || 0,
+            comisionMP: product.comisionMP !== undefined ? product.comisionMP : Number(((product.precioWeb || product.price || 0) * 0.12).toFixed(2)),
+            stockMontevideo: variant.stockMontevideo || 0,
+            stockPinamar: variant.stockPinamar || 0,
+            isVariant: true,
+            variantObj: variant,
+            productObj: product
+          });
+        });
+      } else {
+        list.push({
+          id: product.id,
+          productId: product.id,
+          variantId: undefined,
+          sku: product.codigo || "SIN-SKU",
+          name: product.name,
+          variantName: "",
+          imageUrl: product.imageUrl,
+          precioCompra: product.precioCompra || 0,
+          price: product.price,
+          precioVentaML: product.precioVentaML || 0,
+          comisionML: product.comisionML || 0,
+          precioWeb: product.precioWeb || 0,
+          comisionMP: product.comisionMP !== undefined ? product.comisionMP : Number(((product.precioWeb || product.price || 0) * 0.12).toFixed(2)),
+          stockMontevideo: product.stockMontevideo || 0,
+          stockPinamar: product.stockPinamar || 0,
+          isVariant: false,
+          variantObj: undefined,
+          productObj: product
+        });
+      }
+    });
+    return list;
+  }, [adminSection, store.products]);
+
+  const memoizedStockMarginMetrics = useMemo(() => {
+    let totalProfitValue = 0;
+    let totalCostValue = 0;
+    let totalRetailValue = 0;
+    let countLoss = 0;
+    let countLow = 0;
+    let countOptimal = 0;
+    let countFlexible = 0;
+    let countNoCost = 0;
+
+    memoizedStockItems.forEach((item: any) => {
+      const info = getStockItemMarginInfo(item);
+      const qty = (item.stockMontevideo || 0) + (item.stockPinamar || 0);
+      totalRetailValue += info.price * qty;
+      totalCostValue += info.cost * qty;
+      totalProfitValue += info.profit * qty;
+
+      if (info.status === 'loss') countLoss++;
+      else if (info.status === 'low') countLow++;
+      else if (info.status === 'optimal' || info.status === 'high') countOptimal++;
+      else if (info.status === 'flexible') countFlexible++;
+      else if (info.status === 'noCost') countNoCost++;
+    });
+
+    const avgMargin = totalRetailValue > 0 ? (totalProfitValue / totalRetailValue) * 100 : 0;
+
+    return {
+      totalProfitValue,
+      totalCostValue,
+      totalRetailValue,
+      avgMargin,
+      countLoss,
+      countLow,
+      countOptimal,
+      countFlexible,
+      countNoCost
+    };
+  }, [memoizedStockItems]);
+
+  const memoizedFilteredSortedStockItems = useMemo(() => {
+    if (adminSection !== "stock") return [];
+    const lowStockThresh = typeof store.settings?.lowStockThreshold === 'number' ? store.settings.lowStockThreshold : 5;
+    const normGlobalQ = stockSearchQuery.trim() ? normalizeText(stockSearchQuery) : "";
+    const collapsedGlobalQ = normGlobalQ.replace(/\s+/g, "");
+    const normSkuF = stockSkuFilter.trim() ? normalizeText(stockSkuFilter) : "";
+    const collapsedSkuF = normSkuF.replace(/\s+/g, "");
+    const normNameF = stockNameFilter.trim() ? normalizeText(stockNameFilter) : "";
+    const collapsedNameF = normNameF.replace(/\s+/g, "");
+
+    const filtered = memoizedStockItems.filter((item: any) => {
+      if (normGlobalQ) {
+        const itemSku = item.sku ? normalizeText(String(item.sku)) : "";
+        const itemName = item.name ? normalizeText(String(item.name)) : "";
+        const itemVariantName = item.variantName ? normalizeText(String(item.variantName)) : "";
+        const matchGlobal =
+          itemSku.includes(normGlobalQ) ||
+          (collapsedGlobalQ.length >= 2 && itemSku.replace(/\s+/g, "").includes(collapsedGlobalQ)) ||
+          itemName.includes(normGlobalQ) ||
+          (collapsedGlobalQ.length >= 2 && itemName.replace(/\s+/g, "").includes(collapsedGlobalQ)) ||
+          itemVariantName.includes(normGlobalQ) ||
+          (collapsedGlobalQ.length >= 2 && itemVariantName.replace(/\s+/g, "").includes(collapsedGlobalQ));
+        if (!matchGlobal) return false;
+      }
+
+      if (normSkuF) {
+        const itemSku = item.sku ? normalizeText(String(item.sku)) : "";
+        const matchSku =
+          itemSku.includes(normSkuF) ||
+          (collapsedSkuF.length >= 2 && itemSku.replace(/\s+/g, "").includes(collapsedSkuF));
+        if (!matchSku) return false;
+      }
+
+      if (normNameF) {
+        const fullItemName = normalizeText(`${item.name || ""} ${item.variantName || ""}`);
+        const matchName =
+          fullItemName.includes(normNameF) ||
+          (collapsedNameF.length >= 2 && fullItemName.replace(/\s+/g, "").includes(collapsedNameF));
+        if (!matchName) return false;
+      }
+
+      if (stockCostFilter !== "all") {
+        if (stockCostFilter === "hasCost" && (!item.precioCompra || item.precioCompra <= 0)) return false;
+        if (stockCostFilter === "noCost" && item.precioCompra > 0) return false;
+      }
+
+      if (stockLocalFilter !== "all") {
+        if (stockLocalFilter === "hasPrice" && (!item.price || item.price <= 0)) return false;
+        if (stockLocalFilter === "noPrice" && item.price > 0) return false;
+      }
+
+      if (stockMlFilter !== "all") {
+        if (stockMlFilter === "hasPriceML" && (!item.precioVentaML || item.precioVentaML <= 0)) return false;
+        if (stockMlFilter === "noPriceML" && item.precioVentaML > 0) return false;
+      }
+
+      if (stockMvdFilter !== "all") {
+        if (stockMvdFilter === "out" && item.stockMontevideo > 0) return false;
+        if (stockMvdFilter === "low" && (item.stockMontevideo <= 0 || item.stockMontevideo > lowStockThresh)) return false;
+        if (stockMvdFilter === "ok" && item.stockMontevideo <= lowStockThresh) return false;
+      }
+
+      if (stockPinFilter !== "all") {
+        if (stockPinFilter === "out" && item.stockPinamar > 0) return false;
+        if (stockPinFilter === "low" && (item.stockPinamar <= 0 || item.stockPinamar > lowStockThresh)) return false;
+        if (stockPinFilter === "ok" && item.stockPinamar <= lowStockThresh) return false;
+      }
+
+      if (stockMarginFilter !== "all") {
+        const mInfo = getStockItemMarginInfo(item);
+        if (mInfo.status !== stockMarginFilter) return false;
+      }
+
+      return true;
+    });
+
+    if (!sortField) return filtered;
+
+    return [...filtered].sort((a: any, b: any) => {
+      let valA: any = "";
+      let valB: any = "";
+      switch (sortField) {
+        case "codigo":
+          valA = String(a.sku || "").toLowerCase();
+          valB = String(b.sku || "").toLowerCase();
+          break;
+        case "nombre":
+          valA = `${a.name} ${a.variantName}`.toLowerCase();
+          valB = `${b.name} ${b.variantName}`.toLowerCase();
+          break;
+        case "costo":
+          valA = a.precioCompra || 0;
+          valB = b.precioCompra || 0;
+          break;
+        case "precio_venta":
+          valA = a.price || 0;
+          valB = b.price || 0;
+          break;
+        case "ganancia":
+          valA = getStockItemMarginInfo(a).profit;
+          valB = getStockItemMarginInfo(b).profit;
+          break;
+        case "margen":
+          valA = getStockItemMarginInfo(a).marginPct;
+          valB = getStockItemMarginInfo(b).marginPct;
+          break;
+        case "diagnostico":
+          valA = getStockItemMarginInfo(a).status;
+          valB = getStockItemMarginInfo(b).status;
+          break;
+        case "precio_venta_ml":
+          valA = a.precioVentaML || 0;
+          valB = b.precioVentaML || 0;
+          break;
+        case "comision_ml":
+          valA = a.comisionML || 0;
+          valB = b.comisionML || 0;
+          break;
+        case "mvd_stock":
+          valA = a.stockMontevideo || 0;
+          valB = b.stockMontevideo || 0;
+          break;
+        case "pin_stock":
+          valA = a.stockPinamar || 0;
+          valB = b.stockPinamar || 0;
+          break;
+        default:
+          break;
+      }
+
+      if (typeof valA === "string" && typeof valB === "string") {
+        return sortDirection === "asc" ? valA.localeCompare(valB) : valB.localeCompare(valA);
+      }
+      return sortDirection === "asc" ? Number(valA) - Number(valB) : Number(valB) - Number(valA);
+    });
+  }, [
+    adminSection,
+    memoizedStockItems,
+    store.settings?.lowStockThreshold,
+    stockSearchQuery,
+    stockSkuFilter,
+    stockNameFilter,
+    stockCostFilter,
+    stockLocalFilter,
+    stockMlFilter,
+    stockMvdFilter,
+    stockPinFilter,
+    stockMarginFilter,
+    sortField,
+    sortDirection
+  ]);
 
   const handlePrintTransferReceipt = async (group: any) => {
     const printWindow = window.open("", "_blank", "width=850,height=950");
@@ -10442,299 +10763,10 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
 
                 {/* 9. GESTION DE STOCK GENERAL (DEPOSITO MONTEVIDEO Y PINAMAR) */}
                 {adminSection === "stock" && (() => {
-                  const stockItems = (() => {
-                    const list: any[] = [];
-                    (store.products || []).filter(p => p.active !== false).forEach(product => {
-                      const hasVariants = product.variants && product.variants.length > 0;
-                      if (hasVariants) {
-                        product.variants!.forEach(variant => {
-                          list.push({
-                            id: `${product.id}-${variant.id || variant.sku}`,
-                            productId: product.id,
-                            variantId: variant.id,
-                            sku: variant.sku || product.codigo || "SIN-SKU",
-                            name: product.name,
-                            variantName: `${variant.size} / ${variant.color}`,
-                            imageUrl: variant.imageUrl || product.imageUrl,
-                            precioCompra: product.precioCompra || 0,
-                            price: variant.price || product.price,
-                            precioVentaML: product.precioVentaML || 0,
-                            comisionML: product.comisionML || 0,
-                            precioWeb: product.precioWeb || 0,
-                            comisionMP: product.comisionMP !== undefined ? product.comisionMP : Number(((product.precioWeb || product.price || 0) * 0.12).toFixed(2)),
-                            stockMontevideo: variant.stockMontevideo || 0,
-                            stockPinamar: variant.stockPinamar || 0,
-                            isVariant: true,
-                            variantObj: variant,
-                            productObj: product
-                          });
-                        });
-                      } else {
-                        list.push({
-                          id: product.id,
-                          productId: product.id,
-                          variantId: undefined,
-                          sku: product.codigo || "SIN-SKU",
-                          name: product.name,
-                          variantName: "",
-                          imageUrl: product.imageUrl,
-                          precioCompra: product.precioCompra || 0,
-                          price: product.price,
-                          precioVentaML: product.precioVentaML || 0,
-                          comisionML: product.comisionML || 0,
-                          precioWeb: product.precioWeb || 0,
-                          comisionMP: product.comisionMP !== undefined ? product.comisionMP : Number(((product.precioWeb || product.price || 0) * 0.12).toFixed(2)),
-                          stockMontevideo: product.stockMontevideo || 0,
-                          stockPinamar: product.stockPinamar || 0,
-                          isVariant: false,
-                          variantObj: undefined,
-                          productObj: product
-                        });
-                      }
-                    });
-                    return list;
-                  })();
-
-                  const getItemMarginInfo = (item: any) => {
-                    const cost = Number(item.precioCompra) || 0;
-                    const price = Number(item.price) || 0;
-                    const profit = price - cost;
-                    const marginPct = price > 0 ? (profit / price) * 100 : 0;
-                    const markupPct = cost > 0 ? (profit / cost) * 100 : 0;
-
-                    const priceML = Number(item.precioVentaML) || 0;
-                    const commML = Number(item.comisionML) || 0;
-                    const profitML = priceML - cost - commML;
-                    const marginMLPct = priceML > 0 ? (profitML / priceML) * 100 : 0;
-
-                    const priceWeb = Number(item.precioWeb) || price;
-                    const commMP = (item.comisionMP !== undefined && item.comisionMP !== null) ? Number(item.comisionMP) : Number((priceWeb * 0.12).toFixed(2));
-                    const profitWeb = priceWeb - cost - commMP;
-                    const marginWebPct = priceWeb > 0 ? (profitWeb / priceWeb) * 100 : 0;
-
-                    let status: 'noCost' | 'loss' | 'low' | 'optimal' | 'high' | 'flexible' = 'optimal';
-                    let label = '🟢 Margen Óptimo';
-                    let badgeClass = 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
-                    let recommendation = 'Estructura de precio equilibrada y ganancia saludable.';
-
-                    if (cost <= 0) {
-                      status = 'noCost';
-                      label = '❓ Sin Costo';
-                      badgeClass = 'bg-slate-100 dark:bg-zinc-800 text-slate-500 dark:text-zinc-400 border-slate-300 dark:border-zinc-700';
-                      recommendation = 'Ingresa el costo de compra para calcular la ganancia y margen real.';
-                    } else if (profit < 0) {
-                      status = 'loss';
-                      label = '🚨 A Pérdida';
-                      badgeClass = 'bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/30 font-extrabold';
-                      recommendation = '¡Alerta! Estás vendiendo por debajo del costo. Subir precio de venta urgentemente.';
-                    } else if (marginPct < 20) {
-                      status = 'low';
-                      label = '⚠️ Margen Ajustado';
-                      badgeClass = 'bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30';
-                      recommendation = 'Ganancia muy ajustada (<20%). Se sugiere subir el precio o renegociar el costo.';
-                    } else if (marginPct >= 20 && marginPct < 50) {
-                      status = 'optimal';
-                      label = '🟢 Margen Óptimo';
-                      badgeClass = 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
-                      recommendation = 'Margen equilibrado y ganancia muy adecuada (20%-50%).';
-                    } else if (marginPct >= 50 && marginPct < 65) {
-                      status = 'high';
-                      label = '💎 Excelente Margen';
-                      badgeClass = 'bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/30';
-                      recommendation = 'Alta rentabilidad (>50%). Gran margen de ganancia.';
-                    } else {
-                      status = 'flexible';
-                      label = '💡 Margen Holgado (Se puede bajar)';
-                      badgeClass = 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30';
-                      recommendation = 'Margen muy alto (>65%). Si sientes que está caro para vender rápido, tienes amplio margen para bajar el precio o dar ofertas sin perder rentabilidad.';
-                    }
-
-                    return {
-                      cost,
-                      price,
-                      profit,
-                      marginPct,
-                      markupPct,
-                      priceML,
-                      commML,
-                      profitML,
-                      marginMLPct,
-                      priceWeb,
-                      commMP,
-                      profitWeb,
-                      marginWebPct,
-                      status,
-                      label,
-                      badgeClass,
-                      recommendation
-                    };
-                  };
-
-                  const filteredStockItems = stockItems.filter(item => {
-                    // Global search query
-                    if (stockSearchQuery.trim()) {
-                      const normQ = normalizeText(stockSearchQuery);
-                      const collapsedQ = normQ.replace(/\s+/g, "");
-
-                      const itemSku = item.sku ? normalizeText(String(item.sku)) : "";
-                      const itemName = item.name ? normalizeText(String(item.name)) : "";
-                      const itemVariantName = item.variantName ? normalizeText(String(item.variantName)) : "";
-
-                      const matchGlobal = 
-                        itemSku.includes(normQ) ||
-                        (collapsedQ.length >= 2 && itemSku.replace(/\s+/g, "").includes(collapsedQ)) ||
-                        itemName.includes(normQ) ||
-                        (collapsedQ.length >= 2 && itemName.replace(/\s+/g, "").includes(collapsedQ)) ||
-                        itemVariantName.includes(normQ) ||
-                        (collapsedQ.length >= 2 && itemVariantName.replace(/\s+/g, "").includes(collapsedQ));
-
-                      if (!matchGlobal) return false;
-                    }
-
-                    // Column SKU Filter
-                    if (stockSkuFilter.trim()) {
-                      const normSkuF = normalizeText(stockSkuFilter);
-                      const collapsedSkuF = normSkuF.replace(/\s+/g, "");
-                      const itemSku = item.sku ? normalizeText(String(item.sku)) : "";
-
-                      const matchSku = 
-                        itemSku.includes(normSkuF) || 
-                        (collapsedSkuF.length >= 2 && itemSku.replace(/\s+/g, "").includes(collapsedSkuF));
-
-                      if (!matchSku) return false;
-                    }
-
-                    // Column Name Filter
-                    if (stockNameFilter.trim()) {
-                      const normNameF = normalizeText(stockNameFilter);
-                      const collapsedNameF = normNameF.replace(/\s+/g, "");
-                      const fullItemName = normalizeText(`${item.name || ""} ${item.variantName || ""}`);
-
-                      const matchName = 
-                        fullItemName.includes(normNameF) ||
-                        (collapsedNameF.length >= 2 && fullItemName.replace(/\s+/g, "").includes(collapsedNameF));
-
-                      if (!matchName) return false;
-                    }
-
-                    // Column Cost Filter
-                    if (stockCostFilter !== "all") {
-                      if (stockCostFilter === "hasCost" && (!item.precioCompra || item.precioCompra <= 0)) return false;
-                      if (stockCostFilter === "noCost" && item.precioCompra > 0) return false;
-                    }
-
-                    // Column Local Price Filter
-                    if (stockLocalFilter !== "all") {
-                      if (stockLocalFilter === "hasPrice" && (!item.price || item.price <= 0)) return false;
-                      if (stockLocalFilter === "noPrice" && item.price > 0) return false;
-                    }
-
-                    // Column ML Price Filter
-                    if (stockMlFilter !== "all") {
-                      if (stockMlFilter === "hasPriceML" && (!item.precioVentaML || item.precioVentaML <= 0)) return false;
-                      if (stockMlFilter === "noPriceML" && item.precioVentaML > 0) return false;
-                    }
-
-                    // Column MVD Stock Filter
-                    if (stockMvdFilter !== "all") {
-                      const mvdLow = typeof store.settings?.lowStockThreshold === 'number' ? store.settings.lowStockThreshold : 5;
-                      if (stockMvdFilter === "out" && item.stockMontevideo > 0) return false;
-                      if (stockMvdFilter === "low" && (item.stockMontevideo <= 0 || item.stockMontevideo > mvdLow)) return false;
-                      if (stockMvdFilter === "ok" && item.stockMontevideo <= mvdLow) return false;
-                    }
-
-                    // Column PIN Stock Filter
-                    if (stockPinFilter !== "all") {
-                      const pinLow = typeof store.settings?.lowStockThreshold === 'number' ? store.settings.lowStockThreshold : 5;
-                      if (stockPinFilter === "out" && item.stockPinamar > 0) return false;
-                      if (stockPinFilter === "low" && (item.stockPinamar <= 0 || item.stockPinamar > pinLow)) return false;
-                      if (stockPinFilter === "ok" && item.stockPinamar <= pinLow) return false;
-                    }
-
-                    // Column Margin & Price Diagnosis Filter
-                    if (stockMarginFilter !== "all") {
-                      const mInfo = getItemMarginInfo(item);
-                      if (stockMarginFilter === "loss" && mInfo.status !== "loss") return false;
-                      if (stockMarginFilter === "low" && mInfo.status !== "low") return false;
-                      if (stockMarginFilter === "optimal" && mInfo.status !== "optimal") return false;
-                      if (stockMarginFilter === "high" && mInfo.status !== "high") return false;
-                      if (stockMarginFilter === "flexible" && mInfo.status !== "flexible") return false;
-                      if (stockMarginFilter === "noCost" && mInfo.status !== "noCost") return false;
-                    }
-
-                    return true;
-                  });
-
-                  // Sort items if sortField is selected
-                  const sortedStockItems = [...filteredStockItems];
-                  if (sortField) {
-                    sortedStockItems.sort((a, b) => {
-                      let valA: any = "";
-                      let valB: any = "";
-                      
-                      switch (sortField) {
-                        case "codigo":
-                          valA = String(a.sku || "").toLowerCase();
-                          valB = String(b.sku || "").toLowerCase();
-                          break;
-                        case "nombre":
-                          valA = `${a.name} ${a.variantName}`.toLowerCase();
-                          valB = `${b.name} ${b.variantName}`.toLowerCase();
-                          break;
-                        case "costo":
-                          valA = a.precioCompra || 0;
-                          valB = b.precioCompra || 0;
-                          break;
-                        case "precio_venta":
-                          valA = a.price || 0;
-                          valB = b.price || 0;
-                          break;
-                        case "ganancia": {
-                          valA = getItemMarginInfo(a).profit;
-                          valB = getItemMarginInfo(b).profit;
-                          break;
-                        }
-                        case "margen": {
-                          valA = getItemMarginInfo(a).marginPct;
-                          valB = getItemMarginInfo(b).marginPct;
-                          break;
-                        }
-                        case "diagnostico": {
-                          valA = getItemMarginInfo(a).status;
-                          valB = getItemMarginInfo(b).status;
-                          break;
-                        }
-                        case "precio_venta_ml":
-                          valA = a.precioVentaML || 0;
-                          valB = b.precioVentaML || 0;
-                          break;
-                        case "comision_ml":
-                          valA = a.comisionML || 0;
-                          valB = b.comisionML || 0;
-                          break;
-                        case "mvd_stock":
-                          valA = a.stockMontevideo || 0;
-                          valB = b.stockMontevideo || 0;
-                          break;
-                        case "pin_stock":
-                          valA = a.stockPinamar || 0;
-                          valB = b.stockPinamar || 0;
-                          break;
-                        default:
-                          break;
-                      }
-
-                      if (typeof valA === "string" && typeof valB === "string") {
-                        return sortDirection === "asc"
-                          ? valA.localeCompare(valB)
-                          : valB.localeCompare(valA);
-                      } else {
-                        return sortDirection === "asc"
-                          ? Number(valA) - Number(valB)
-                          : Number(valB) - Number(valA);
-                      }
-                    });
-                  }
+                  const stockItems = memoizedStockItems;
+                  const getItemMarginInfo = getStockItemMarginInfo;
+                  const filteredStockItems = memoizedFilteredSortedStockItems;
+                  const sortedStockItems = memoizedFilteredSortedStockItems;
 
                   // Pagination mathematics
                   const itemsPerPage = 10;
@@ -10742,45 +10774,7 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                   const safePage = Math.min(stockPage, totalPages);
                   const startIndex = (safePage - 1) * itemsPerPage;
                   const paginatedItems = sortedStockItems.slice(startIndex, startIndex + itemsPerPage);
-
-                  const marginMetrics = (() => {
-                    let totalProfitValue = 0;
-                    let totalCostValue = 0;
-                    let totalRetailValue = 0;
-                    let countLoss = 0;
-                    let countLow = 0;
-                    let countOptimal = 0;
-                    let countFlexible = 0;
-                    let countNoCost = 0;
-
-                    stockItems.forEach(item => {
-                      const info = getItemMarginInfo(item);
-                      const qty = (item.stockMontevideo || 0) + (item.stockPinamar || 0);
-                      totalRetailValue += info.price * qty;
-                      totalCostValue += info.cost * qty;
-                      totalProfitValue += info.profit * qty;
-
-                      if (info.status === 'loss') countLoss++;
-                      else if (info.status === 'low') countLow++;
-                      else if (info.status === 'optimal' || info.status === 'high') countOptimal++;
-                      else if (info.status === 'flexible') countFlexible++;
-                      else if (info.status === 'noCost') countNoCost++;
-                    });
-
-                    const avgMargin = totalRetailValue > 0 ? (totalProfitValue / totalRetailValue) * 100 : 0;
-
-                    return {
-                      totalProfitValue,
-                      totalCostValue,
-                      totalRetailValue,
-                      avgMargin,
-                      countLoss,
-                      countLow,
-                      countOptimal,
-                      countFlexible,
-                      countNoCost
-                    };
-                  })();
+                  const marginMetrics = memoizedStockMarginMetrics;
 
                   return (
                     <div className="space-y-6">
@@ -10820,11 +10814,11 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                             onClick={async () => {
                               showToast("Actualizando existencias...", "info");
                               try {
-                                const res = await fetch("/api/store");
-                                if (res.ok) {
-                                  const data = await res.json();
-                                  setStore(data);
+                                const fresh = await fetchStoreData(true);
+                                if (fresh) {
                                   showToast("¡Existencias actualizadas en tiempo real!", "success");
+                                } else {
+                                  showToast("Error al conectar con la base de datos", "error");
                                 }
                               } catch (err) {
                                 showToast("Error al conectar con la base de datos", "error");

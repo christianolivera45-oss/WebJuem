@@ -21,6 +21,13 @@ import crypto from "crypto";
 import sharp from "sharp";
 import { createServer as createViteServer } from "vite";
 import { ShopState } from "./src/types";
+import {
+  buildProductLookup,
+  calculateInventoryMetrics,
+  calculateOrderFinancials,
+  computeComboCostFromLookup,
+  isMercadoLibreChannel
+} from "./src/utils/finance";
 import pg from "pg";
 import { v2 as cloudinary } from "cloudinary";
 import multer from "multer";
@@ -2213,6 +2220,7 @@ let cachedDbStateTime = 0;
 let cachedPublicDbState: ShopState | null = null;
 let cachedPublicDbStateTime = 0;
 let cachedPublicStorePayload: any = null;
+let cachedAdminStorePayload: any = null;
 const DB_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutos de caché en memoria (se invalida en cada escritura)
 
 let cachedHomeHtml: string | null = null;
@@ -2228,18 +2236,61 @@ let lastSyncedIsoWeek: string | null = null;
 let inflightFullDbPromise: Promise<ShopState> | null = null;
 let inflightPublicDbPromise: Promise<ShopState> | null = null;
 
-function invalidateDbCache() {
+function cloneLightValue<T>(val: T): T {
+  if (val === undefined || val === null) return val;
+  return typeof structuredClone === "function" ? structuredClone(val) : JSON.parse(JSON.stringify(val));
+}
+
+function buildLastSavedSnapshot(state: ShopState): ShopState {
+  // Solo clona los campos que saveDbStateInternal realmente compara (evita clonar órdenes/boletas/envíos completos)
+  return {
+    categories: cloneLightValue(state.categories || []),
+    dbCategories: cloneLightValue(state.dbCategories || []),
+    dbSubcategories: cloneLightValue(state.dbSubcategories || []),
+    settings: cloneLightValue(state.settings),
+    products: cloneLightValue(state.products || []),
+    coupons: cloneLightValue(state.coupons || []),
+    adminCredentials: cloneLightValue(state.adminCredentials),
+    stockAdjustments: cloneLightValue(state.stockAdjustments || []),
+    stateVersion: state.stateVersion
+  };
+}
+
+function syncCachesFromFullState(fullState: ShopState) {
+  cachedAdminStorePayload = { ...fullState, isAdminScope: true };
+
+  const publicProducts = (fullState.products || [])
+    .filter((p: any) => p && p.active !== false)
+    .map((p: any) => stripConfidentialProductFields(p));
+  const publicCoupons = (fullState.coupons || []).filter((c: any) => c && c.active !== false);
+
+  cachedPublicDbState = {
+    categories: fullState.categories || (fullState.dbCategories || []).map(c => c.nombre),
+    dbCategories: fullState.dbCategories,
+    dbSubcategories: fullState.dbSubcategories,
+    settings: fullState.settings,
+    products: publicProducts,
+    coupons: publicCoupons
+  };
+  cachedPublicDbStateTime = Date.now();
+  cachedPublicStorePayload = null;
+}
+
+function invalidateDbCache(scope: "all" | "admin_only" = "all") {
   cachedDbState = null;
   cachedDbStateTime = 0;
-  cachedPublicDbState = null;
-  cachedPublicDbStateTime = 0;
-  cachedPublicStorePayload = null;
-  cachedHomeHtml = null;
-  cachedHomeHtmlTime = 0;
-  cachedSitemapXml = null;
-  cachedSitemapImageXml = null;
-  cachedLlmsTxt = null;
-  cachedAiCatalogJson = null;
+  cachedAdminStorePayload = null;
+  if (scope === "all") {
+    cachedPublicDbState = null;
+    cachedPublicDbStateTime = 0;
+    cachedPublicStorePayload = null;
+    cachedHomeHtml = null;
+    cachedHomeHtmlTime = 0;
+    cachedSitemapXml = null;
+    cachedSitemapImageXml = null;
+    cachedLlmsTxt = null;
+    cachedAiCatalogJson = null;
+  }
 }
 
 async function getPublicDbState(forceRefresh = false): Promise<ShopState> {
@@ -2448,18 +2499,64 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
 
   const runFull = (async (): Promise<ShopState> => {
   try {
-    // 1. Fetch settings from shop_state row where id = 'settings'
-    const settingsRes = await pool.query("SELECT state FROM shop_state WHERE id = 'settings';");
+    // Run all independent table fetches in a single parallel batch (1 RTT instead of 15 sequential RTTs)
+    const [
+      settingsRes,
+      catRes,
+      subRes,
+      coupRes,
+      adminRes,
+      allProdRes,
+      imagesRes,
+      variantsRes,
+      ordersRes,
+      itemsRes,
+      billsRes,
+      shippingsRes,
+      originsRes,
+      adjRes
+    ] = await Promise.all([
+      pool.query("SELECT state FROM shop_state WHERE id = 'settings';"),
+      pool.query("SELECT id, nombre, icono, orden, active, hide_on_home FROM categories ORDER BY orden ASC;"),
+      pool.query("SELECT id, nombre, categoria_id, active FROM subcategories;"),
+      pool.query("SELECT code, discount_percent, expiration_date, active, max_uses, uses_count, discount_type, discount_amount FROM coupons;"),
+      pool.query("SELECT username, password_hash, session_token FROM admin_credentials;"),
+      pool.query(`
+        SELECT id, name, price, stock, category, featured, image_url, created_at, updated_at, description, categoria_id, original_price, subcategoria_id, active, paused, sizes, colors, is_3d, hours_per_unit,
+               size_chart_enabled, size_chart_show_superior, size_chart_show_inferior, size_chart_show_calzado, size_chart_show_recommender, size_chart_data, consult_only,
+               categorias_adicionales, subcategorias_adicionales, codigo, gtin,
+               precio_compra, precio_con_40, comision_ml, comision_ml_porcentaje, costo_fijo_ml, comision_mp, precio_venta_ml, precio_web, descuento_porcentaje, stock_pinamar, stock_montevideo, is_combo, combo_components, calc_web_price_from_ml, card_rotation_images
+        FROM public.products
+        ORDER BY id DESC;
+      `),
+      pool.query("SELECT product_id, image_url, order_index FROM public.product_images ORDER BY order_index ASC;")
+        .catch((imgErr) => { console.warn("Product images table read failed (possibly not created yet):", imgErr); return { rows: [] as any[] }; }),
+      pool.query("SELECT id, product_id, sku, size_value, color_name, color_code, additional_price, stock, image_url, imagenes, price, stock_pinamar, stock_montevideo FROM public.product_variants WHERE active = true;")
+        .catch((varErr) => { console.warn("Product variants table read failed (possibly not created yet):", varErr); return { rows: [] as any[] }; }),
+      pool.query("SELECT id, customer_email, customer_name, customer_phone, subtotal, discount_amount, shipping_cost, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, updated_at, surcharge_amount, payment_id, payment_fee, payment_net_received, payment_details FROM public.orders ORDER BY created_at DESC;")
+        .catch((ordErr) => { console.warn("Orders table read failed:", ordErr); return null; }),
+      pool.query("SELECT id, order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml, cost_price FROM public.order_items;")
+        .catch((itemErr) => { console.warn("Order items table read failed:", itemErr); return null; }),
+      pool.query("SELECT id, provider_name, provider_rut, document_type, document_number, date, currency, subtotal, iva_amount, total, payment_method, deposito_origen, notes, items, created_at, updated_at FROM public.bills ORDER BY date DESC, created_at DESC;")
+        .catch((billErr) => { console.warn("Bills database table read failed (possibly not created yet):", billErr); return null; }),
+      pool.query("SELECT id, order_number, customer_name, customer_phone, delivery_hours, delivery_address, comments, branch, shipping_cost, status, created_at, updated_at, order_id FROM public.shippings ORDER BY created_at DESC;")
+        .catch((shipErr) => { console.warn("Shippings database table read failed:", shipErr); return null; }),
+      pool.query("SELECT id, name, address, contact FROM public.shipping_origins;")
+        .catch((origErr) => { console.warn("Shipping origins database table read failed:", origErr); return null; }),
+      pool.query("SELECT state FROM shop_state WHERE id = 'stock_adjustments';")
+        .catch((adjErr) => { console.warn("Stock adjustments database read failed:", adjErr); return null; })
+    ]);
+
+    // 1. Settings
     let settings = DEFAULT_SHOP_STATE.settings;
     if (settingsRes.rows.length > 0) {
       settings = settingsRes.rows[0].state;
     }
-    
+
     let settingsUpdated = false;
-    // Auto-migrate to the actual JUEM logo if no image logo is configured, or if the current logoImageUrl is empty/placeholder/text type
-    if (!settings.logoImageUrl || 
-        settings.logoImageUrl.trim() === "" || 
-        settings.logoImageUrl.includes("placeholder") || 
+    if (!settings.logoImageUrl ||
+        settings.logoImageUrl.trim() === "" ||
+        settings.logoImageUrl.includes("placeholder") ||
         settings.logoType !== "image") {
       settings.logoImageUrl = "https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png";
       settings.logoType = "image";
@@ -2468,43 +2565,26 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
     }
 
     const newTransferDetails = "Numero de cuenta \nMercado Pago : 1004278620163\nRed pagos y abitab\nJoana Baptista : 4.051.645-7";
-    if (!settings.transferDetails || 
-        settings.transferDetails.trim() === "" || 
-        settings.transferDetails.includes("Realiza tu transferencia") || 
+    if (!settings.transferDetails ||
+        settings.transferDetails.trim() === "" ||
+        settings.transferDetails.includes("Realiza tu transferencia") ||
         settings.transferDetails.includes("BROU, Itaú, Santander, BBVA")) {
       settings.transferDetails = newTransferDetails;
       settingsUpdated = true;
     }
 
-    // Default migration for carousel lighting so it never appears excessively dark
-    if (settings.bannerLightLeft === undefined) {
-      settings.bannerLightLeft = 85;
-      settingsUpdated = true;
-    }
-    if (settings.bannerLightCenter === undefined) {
-      settings.bannerLightCenter = 90;
-      settingsUpdated = true;
-    }
-    if (settings.bannerLightRight === undefined) {
-      settings.bannerLightRight = 95;
-      settingsUpdated = true;
-    }
-    if (settings.bannerHeight === undefined || settings.bannerHeight === "tall") {
-      settings.bannerHeight = "compact";
-      settingsUpdated = true;
-    }
-    if (settings.bannerOpacity === undefined || settings.bannerOpacity < 50) {
-      settings.bannerOpacity = 100;
-      settingsUpdated = true;
-    }
+    if (settings.bannerLightLeft === undefined) { settings.bannerLightLeft = 85; settingsUpdated = true; }
+    if (settings.bannerLightCenter === undefined) { settings.bannerLightCenter = 90; settingsUpdated = true; }
+    if (settings.bannerLightRight === undefined) { settings.bannerLightRight = 95; settingsUpdated = true; }
+    if (settings.bannerHeight === undefined || settings.bannerHeight === "tall") { settings.bannerHeight = "compact"; settingsUpdated = true; }
+    if (settings.bannerOpacity === undefined || settings.bannerOpacity < 50) { settings.bannerOpacity = 100; settingsUpdated = true; }
 
     if (settingsUpdated) {
       pool.query("INSERT INTO shop_state (id, state) VALUES ('settings', $1) ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state;", [JSON.stringify(settings)])
         .catch(err => console.error("Error migrating settings on getDbState:", err));
     }
 
-    // 2. Fetch categories
-    const catRes = await pool.query("SELECT id, nombre, icono, orden, active, hide_on_home FROM categories ORDER BY orden ASC;");
+    // 2. Categories & 3. Subcategories & 4. Coupons & 5. Admin credentials
     const dbCategories = catRes.rows.map(row => ({
       id: row.id,
       nombre: row.nombre,
@@ -2514,8 +2594,6 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
       hide_on_home: !!row.hide_on_home
     }));
 
-    // 3. Fetch subcategories
-    const subRes = await pool.query("SELECT id, nombre, categoria_id, active FROM subcategories;");
     const dbSubcategories = subRes.rows.map(row => ({
       id: row.id,
       nombre: row.nombre,
@@ -2523,8 +2601,6 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
       active: row.active !== false
     }));
 
-    // 4. Fetch coupons
-    const coupRes = await pool.query("SELECT code, discount_percent, expiration_date, active, max_uses, uses_count, discount_type, discount_amount FROM coupons;");
     const coupons = coupRes.rows.map(row => ({
       code: row.code,
       discount_percent: Number(row.discount_percent || 0),
@@ -2536,8 +2612,6 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
       discount_amount: row.discount_amount !== null && row.discount_amount !== undefined ? Number(row.discount_amount) : 0
     }));
 
-    // 5. Fetch admin credentials
-    const adminRes = await pool.query("SELECT username, password_hash, session_token FROM admin_credentials;");
     let adminCredentials = currentStoreState.adminCredentials;
     if (adminRes.rows.length > 0) {
       adminCredentials = {
@@ -2547,76 +2621,69 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
       };
     }
 
-    // 6. Fetch products where active = true (logical soft delete)
-    const prodRes = await pool.query(`
-      SELECT id, name, price, stock, category, featured, image_url, created_at, updated_at, description, categoria_id, original_price, subcategoria_id, active, paused, sizes, colors, is_3d, hours_per_unit,
-             size_chart_enabled, size_chart_show_superior, size_chart_show_inferior, size_chart_show_calzado, size_chart_show_recommender, size_chart_data, consult_only,
-             categorias_adicionales, subcategorias_adicionales, codigo, gtin,
-             precio_compra, precio_con_40, comision_ml, comision_ml_porcentaje, costo_fijo_ml, comision_mp, precio_venta_ml, precio_web, descuento_porcentaje, stock_pinamar, stock_montevideo, is_combo, combo_components, card_rotation_images
-      FROM public.products 
-      WHERE active = true 
-      ORDER BY id DESC;
-    `);
-
-    // Fetch product multiple images
+    // 6. Product images & variants maps
     const productImagesMap: Record<number, string[]> = {};
-    try {
-      const imagesRes = await pool.query("SELECT product_id, image_url, order_index FROM public.product_images ORDER BY order_index ASC;");
-      for (const imgRow of imagesRes.rows) {
-        const pid = imgRow.product_id;
-        if (!productImagesMap[pid]) {
-          productImagesMap[pid] = [];
-        }
-        productImagesMap[pid].push(imgRow.image_url);
-      }
-    } catch (imgErr) {
-      console.warn("Product images table read failed (possibly not created yet):", imgErr);
+    for (const imgRow of imagesRes.rows) {
+      const pid = imgRow.product_id;
+      if (!productImagesMap[pid]) productImagesMap[pid] = [];
+      productImagesMap[pid].push(imgRow.image_url);
     }
 
-    // Fetch product variants
     const productVariantsMap: Record<number, any[]> = {};
-    try {
-      const variantsRes = await pool.query("SELECT id, product_id, sku, size_value, color_name, color_code, additional_price, stock, image_url, imagenes, price, stock_pinamar, stock_montevideo FROM public.product_variants WHERE active = true;");
-      for (const vRow of variantsRes.rows) {
-        const pid = vRow.product_id;
-        if (!productVariantsMap[pid]) {
-          productVariantsMap[pid] = [];
-        }
-        const normGal = normalizeVariantGallery(vRow.imagenes, vRow.image_url);
-        productVariantsMap[pid].push({
-          id: String(vRow.id),
-          sku: vRow.sku || "",
-          size: vRow.size_value || "",
-          color: vRow.color_name || "",
-          colorCode: vRow.color_code || "",
-          priceDelta: vRow.additional_price ? Number(vRow.additional_price) : 0,
-          stock: vRow.stock ? Number(vRow.stock) : 0,
-          imageUrl: normGal.imageUrl,
-          imagenes: normGal.imagenes,
-          price: vRow.price !== null && vRow.price !== undefined ? Number(vRow.price) : undefined,
-          stockPinamar: vRow.stock_pinamar ? Number(vRow.stock_pinamar) : 0,
-          stockMontevideo: vRow.stock_montevideo ? Number(vRow.stock_montevideo) : 0
-        });
-      }
-    } catch (varErr) {
-      console.warn("Product variants table read failed (possibly not created yet):", varErr);
+    for (const vRow of variantsRes.rows) {
+      const pid = vRow.product_id;
+      if (!productVariantsMap[pid]) productVariantsMap[pid] = [];
+      const normGal = normalizeVariantGallery(vRow.imagenes, vRow.image_url);
+      productVariantsMap[pid].push({
+        id: String(vRow.id),
+        sku: vRow.sku || "",
+        size: vRow.size_value || "",
+        color: vRow.color_name || "",
+        colorCode: vRow.color_code || "",
+        priceDelta: vRow.additional_price ? Number(vRow.additional_price) : 0,
+        stock: vRow.stock ? Number(vRow.stock) : 0,
+        imageUrl: normGal.imageUrl,
+        imagenes: normGal.imagenes,
+        price: vRow.price !== null && vRow.price !== undefined ? Number(vRow.price) : undefined,
+        stockPinamar: vRow.stock_pinamar ? Number(vRow.stock_pinamar) : 0,
+        stockMontevideo: vRow.stock_montevideo ? Number(vRow.stock_montevideo) : 0
+      });
     }
 
-    const products = prodRes.rows.map(row => {
+    // Split active vs historical inactive products from single query
+    const products: any[] = [];
+    const historicalProductCosts: Record<string, any> = {};
+
+    for (const row of allProdRes.rows) {
+      if (row.active === false) {
+        historicalProductCosts[String(row.id)] = {
+          id: String(row.id),
+          name: row.name,
+          codigo: row.codigo || "",
+          precioCompra: row.precio_compra !== null && row.precio_compra !== undefined ? Number(row.precio_compra) : undefined,
+          comisionML: row.comision_ml !== null && row.comision_ml !== undefined ? Number(row.comision_ml) : undefined,
+          is3D: row.is_3d === true,
+          isCombo: row.is_combo === true,
+          comboComponents: Array.isArray(row.combo_components) ? row.combo_components : (typeof row.combo_components === "string" ? JSON.parse(row.combo_components) : []),
+          active: false
+        };
+        continue;
+      }
+
       const pid = row.id;
       const variants = productVariantsMap[pid] || [];
-      
+
       let stockVal = Number(row.stock);
       let stockPinamarVal = row.stock_pinamar !== null && row.stock_pinamar !== undefined ? Number(row.stock_pinamar) : undefined;
       let stockMontevideoVal = row.stock_montevideo !== null && row.stock_montevideo !== undefined ? Number(row.stock_montevideo) : undefined;
-      
+
       if (variants.length > 0) {
         stockVal = variants.reduce((sum, v) => sum + (v.stock || 0), 0);
         stockPinamarVal = variants.reduce((sum, v) => sum + (v.stockPinamar || 0), 0);
         stockMontevideoVal = variants.reduce((sum, v) => sum + (v.stockMontevideo || 0), 0);
       }
 
-      return {
+      products.push({
         id: String(pid),
         codigo: row.codigo || "",
         gtin: row.gtin || "",
@@ -2677,21 +2744,16 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         isCombo: row.is_combo === true,
         comboComponents: Array.isArray(row.combo_components) ? row.combo_components : (typeof row.combo_components === 'string' ? JSON.parse(row.combo_components) : []),
         calcWebPriceFromML: row.calc_web_price_from_ml !== false
-      };
-    });
+      });
+    }
 
-    // 7. Fetch orders & their items
+    // 7. Orders & items
     let orders: any[] = [];
-    try {
-      const ordersRes = await pool.query("SELECT id, customer_email, customer_name, customer_phone, subtotal, discount_amount, shipping_cost, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, updated_at, surcharge_amount, payment_id, payment_fee, payment_net_received, payment_details FROM public.orders ORDER BY created_at DESC;");
-      
-      const itemsRes = await pool.query("SELECT id, order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml FROM public.order_items;");
+    if (ordersRes && itemsRes) {
       const orderItemsMap: Record<string, any[]> = {};
       for (const item of itemsRes.rows) {
         const oid = item.order_id;
-        if (!orderItemsMap[oid]) {
-          orderItemsMap[oid] = [];
-        }
+        if (!orderItemsMap[oid]) orderItemsMap[oid] = [];
         orderItemsMap[oid].push({
           id: item.id,
           productId: item.product_id ? String(item.product_id) : undefined,
@@ -2703,10 +2765,11 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
           unitPrice: Number(item.unit_price),
           quantity: Number(item.quantity),
           totalPrice: Number(item.total_price),
-          comisionML: item.comision_ml !== null && item.comision_ml !== undefined ? Number(item.comision_ml) : undefined
+          comisionML: item.comision_ml !== null && item.comision_ml !== undefined ? Number(item.comision_ml) : undefined,
+          costPrice: item.cost_price !== null && item.cost_price !== undefined ? Number(item.cost_price) : undefined
         });
       }
- 
+
       orders = ordersRes.rows.map(row => ({
         id: row.id,
         customerEmail: row.customer_email,
@@ -2732,105 +2795,80 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
         items: orderItemsMap[row.id] || []
       }));
-    } catch (ordErr) {
-      console.warn("Orders database tables read failed (possibly not created yet):", ordErr);
     }
 
-    // 7.5 Fetch bills
-    let bills: any[] = [];
-    try {
-      const billsRes = await pool.query("SELECT id, provider_name, provider_rut, document_type, document_number, date, currency, subtotal, iva_amount, total, payment_method, deposito_origen, notes, items, created_at, updated_at FROM public.bills ORDER BY date DESC, created_at DESC;");
-      bills = billsRes.rows.map(row => {
-        // Date is fetched from DB. Ensure we format it cleanly.
-        let formattedDate = "";
-        if (row.date) {
-          try {
-            const d = new Date(row.date);
-            const yr = d.getFullYear();
-            const mo = String(d.getMonth() + 1).padStart(2, "0");
-            const dy = String(d.getDate()).padStart(2, "0");
-            formattedDate = `${yr}-${mo}-${dy}`;
-          } catch (e) {
-            formattedDate = String(row.date);
+    // 7.5 Bills
+    const bills: any[] = billsRes
+      ? billsRes.rows.map(row => {
+          let formattedDate = "";
+          if (row.date) {
+            try {
+              const d = new Date(row.date);
+              const yr = d.getFullYear();
+              const mo = String(d.getMonth() + 1).padStart(2, "0");
+              const dy = String(d.getDate()).padStart(2, "0");
+              formattedDate = `${yr}-${mo}-${dy}`;
+            } catch {
+              formattedDate = String(row.date);
+            }
           }
-        }
-        return {
+          return {
+            id: row.id,
+            providerName: row.provider_name,
+            providerRut: row.provider_rut || "",
+            documentType: row.document_type || "Boleta Contado",
+            documentNumber: row.document_number || "",
+            date: formattedDate,
+            currency: row.currency || "UYU",
+            subtotal: Number(row.subtotal || 0),
+            ivaAmount: Number(row.iva_amount || 0),
+            total: Number(row.total || 0),
+            paymentMethod: row.payment_method || "Contado",
+            depositoOrigen: row.deposito_origen || "Pinamar",
+            notes: row.notes || "",
+            items: Array.isArray(row.items) ? row.items : [],
+            createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+            updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined
+          };
+        })
+      : (currentStoreState.bills || []);
+
+    // Shippings
+    const shippings: any[] = shippingsRes
+      ? shippingsRes.rows.map(row => ({
           id: row.id,
-          providerName: row.provider_name,
-          providerRut: row.provider_rut || "",
-          documentType: row.document_type || "Boleta Contado",
-          documentNumber: row.document_number || "",
-          date: formattedDate,
-          currency: row.currency || "UYU",
-          subtotal: Number(row.subtotal || 0),
-          ivaAmount: Number(row.iva_amount || 0),
-          total: Number(row.total || 0),
-          paymentMethod: row.payment_method || "Contado",
-          depositoOrigen: row.deposito_origen || "Pinamar",
-          notes: row.notes || "",
-          items: Array.isArray(row.items) ? row.items : [],
+          orderNumber: row.order_number,
+          customerName: row.customer_name,
+          customerPhone: row.customer_phone || "",
+          deliveryHours: row.delivery_hours || "",
+          deliveryAddress: row.delivery_address,
+          comments: row.comments || "",
+          branch: row.branch,
+          shippingCost: Number(row.shipping_cost || 0),
+          status: row.status || "Pendiente",
           createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-          updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined
-        };
-      });
-    } catch (billErr) {
-      console.warn("Bills database table read failed (possibly not created yet):", billErr);
-      bills = currentStoreState.bills || [];
-    }
+          updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+          orderId: row.order_id || null
+        }))
+      : (currentStoreState.shippings || []);
 
-    // Fetch shippings
-    let shippings: any[] = [];
-    try {
-      const shippingsRes = await pool.query("SELECT id, order_number, customer_name, customer_phone, delivery_hours, delivery_address, comments, branch, shipping_cost, status, created_at, updated_at, order_id FROM public.shippings ORDER BY created_at DESC;");
-      shippings = shippingsRes.rows.map(row => ({
-        id: row.id,
-        orderNumber: row.order_number,
-        customerName: row.customer_name,
-        customerPhone: row.customer_phone || "",
-        deliveryHours: row.delivery_hours || "",
-        deliveryAddress: row.delivery_address,
-        comments: row.comments || "",
-        branch: row.branch,
-        shippingCost: Number(row.shipping_cost || 0),
-        status: row.status || "Pendiente",
-        createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
-        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
-        orderId: row.order_id || null
-      }));
-    } catch (shipErr) {
-      console.warn("Shippings database table read failed:", shipErr);
-      shippings = currentStoreState.shippings || [];
-    }
-
-    // Fetch shippingOrigins
-    let shippingOrigins: any[] = [];
-    try {
-      const originsRes = await pool.query("SELECT id, name, address, contact FROM public.shipping_origins;");
-      shippingOrigins = originsRes.rows.map(row => ({
-        id: row.id,
-        name: row.name,
-        address: row.address,
-        contact: row.contact
-      }));
-    } catch (origErr) {
-      console.warn("Shipping origins database table read failed:", origErr);
-      shippingOrigins = currentStoreState.shippingOrigins || [];
-    }
+    // Shipping origins
+    const shippingOrigins: any[] = originsRes
+      ? originsRes.rows.map(row => ({
+          id: row.id,
+          name: row.name,
+          address: row.address,
+          contact: row.contact
+        }))
+      : (currentStoreState.shippingOrigins || []);
 
     const recalculatedProducts = recalculateComboStocks(products);
     const { products: sanitizedDbProducts } = sanitizeProductsImages(recalculatedProducts);
 
-    // Fetch stock adjustments
-    let stockAdjustments: any[] = [];
-    try {
-      const adjRes = await pool.query("SELECT state FROM shop_state WHERE id = 'stock_adjustments';");
-      if (adjRes.rows.length > 0) {
-        stockAdjustments = adjRes.rows[0].state || [];
-      }
-    } catch (adjErr) {
-      console.warn("Stock adjustments database read failed:", adjErr);
-      stockAdjustments = currentStoreState.stockAdjustments || [];
-    }
+    // Stock adjustments
+    const stockAdjustments: any[] = adjRes
+      ? (adjRes.rows.length > 0 ? (adjRes.rows[0].state || []) : [])
+      : (currentStoreState.stockAdjustments || []);
 
     const stateVersion = computeProductsChecksum(sanitizedDbProducts);
     const finalDbState = {
@@ -2839,6 +2877,7 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
       dbSubcategories,
       settings,
       products: sanitizedDbProducts,
+      historicalProductCosts,
       coupons,
       adminCredentials,
       orders,
@@ -2850,15 +2889,14 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
     };
 
     try {
-      lastSavedStoreState = JSON.parse(JSON.stringify(finalDbState));
+      lastSavedStoreState = buildLastSavedSnapshot(finalDbState);
     } catch (e) {
       console.error("Error setting lastSavedStoreState inside getDbState:", e);
     }
 
     cachedDbState = finalDbState;
     cachedDbStateTime = Date.now();
-    // Keep public cache strictly isolated from full admin payload
-    cachedPublicStorePayload = null;
+    syncCachesFromFullState(finalDbState);
 
     return finalDbState;
   } catch (err: any) {
@@ -2980,6 +3018,9 @@ async function saveAdminCredentialsOnly(creds: { username: string; passwordHash:
     if (cachedDbState) {
       cachedDbState.adminCredentials = creds;
     }
+    if (cachedAdminStorePayload) {
+      cachedAdminStorePayload.adminCredentials = creds;
+    }
     if (lastSavedStoreState) {
       lastSavedStoreState.adminCredentials = creds;
     }
@@ -3040,74 +3081,90 @@ async function saveDbStateInternal(state: ShopState): Promise<boolean> {
   if (!pool) return false;
 
   try {
-    // 1. Settings (global custom layout properties)
-    await pool.query(
-      "INSERT INTO shop_state (id, state) VALUES ('settings', $1) ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state;",
-      [JSON.stringify(state.settings)]
-    );
+    const prev = lastSavedStoreState;
 
-    // 2. Categories hard delete logic & upsert
-    const existingCatsRes = await pool.query("SELECT id FROM categories;");
-    const existingCatIds = existingCatsRes.rows.map(r => r.id);
-    const incomingCatIds = (state.dbCategories || []).map(c => c.id);
-
-    const deletedCatIds = existingCatIds.filter(id => !incomingCatIds.includes(id));
-    if (deletedCatIds.length > 0) {
-      await pool.query("DELETE FROM categories WHERE id = ANY($1);", [deletedCatIds]);
-    }
-
-    for (const cat of state.dbCategories || []) {
-      const activeVal = cat.active !== false;
-      const hideOnHomeVal = !!cat.hide_on_home;
+    // 1. Settings (skip if unchanged)
+    if (!prev || JSON.stringify(state.settings) !== JSON.stringify(prev.settings)) {
       await pool.query(
-        "INSERT INTO categories (id, nombre, icono, orden, active, hide_on_home) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET nombre = EXCLUDED.nombre, icono = EXCLUDED.icono, orden = EXCLUDED.orden, active = EXCLUDED.active, hide_on_home = EXCLUDED.hide_on_home;",
-        [cat.id, cat.nombre, cat.icono || "Shirt", cat.orden || 1, activeVal, hideOnHomeVal]
+        "INSERT INTO shop_state (id, state) VALUES ('settings', $1) ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state;",
+        [JSON.stringify(state.settings)]
       );
     }
 
-    // 3. Subcategories hard delete logic & upsert
-    const existingSubsRes = await pool.query("SELECT id FROM subcategories;");
-    const existingSubIds = existingSubsRes.rows.map(r => r.id);
-    const incomingSubIds = (state.dbSubcategories || []).map(s => s.id);
+    // 2. Categories hard delete logic & upsert (skip if unchanged)
+    if (!prev || JSON.stringify(state.dbCategories || []) !== JSON.stringify(prev.dbCategories || [])) {
+      const existingCatsRes = await pool.query("SELECT id FROM categories;");
+      const existingCatIds = existingCatsRes.rows.map(r => r.id);
+      const incomingCatIds = (state.dbCategories || []).map(c => c.id);
 
-    const deletedSubIds = existingSubIds.filter(id => !incomingSubIds.includes(id));
-    if (deletedSubIds.length > 0) {
-      await pool.query("DELETE FROM subcategories WHERE id = ANY($1);", [deletedSubIds]);
-    }
+      const deletedCatIds = existingCatIds.filter(id => !incomingCatIds.includes(id));
+      if (deletedCatIds.length > 0) {
+        await pool.query("DELETE FROM categories WHERE id = ANY($1);", [deletedCatIds]);
+      }
 
-    for (const sub of state.dbSubcategories || []) {
-      const activeVal = sub.active !== false;
-      await pool.query(
-        "INSERT INTO subcategories (id, nombre, categoria_id, active) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET nombre = EXCLUDED.nombre, categoria_id = EXCLUDED.categoria_id, active = EXCLUDED.active;",
-        [sub.id, sub.nombre, sub.categoria_id, activeVal]
+      await Promise.all(
+        (state.dbCategories || []).map(cat => {
+          const activeVal = cat.active !== false;
+          const hideOnHomeVal = !!cat.hide_on_home;
+          return pool.query(
+            "INSERT INTO categories (id, nombre, icono, orden, active, hide_on_home) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET nombre = EXCLUDED.nombre, icono = EXCLUDED.icono, orden = EXCLUDED.orden, active = EXCLUDED.active, hide_on_home = EXCLUDED.hide_on_home;",
+            [cat.id, cat.nombre, cat.icono || "Shirt", cat.orden || 1, activeVal, hideOnHomeVal]
+          );
+        })
       );
     }
 
-    // 4. Coupons hard delete logic & upsert
-    const existingCouponsRes = await pool.query("SELECT code FROM coupons;");
-    const existingCodes = existingCouponsRes.rows.map(r => r.code);
-    const incomingCodes = (state.coupons || []).map(c => c.code);
+    // 3. Subcategories hard delete logic & upsert (skip if unchanged)
+    if (!prev || JSON.stringify(state.dbSubcategories || []) !== JSON.stringify(prev.dbSubcategories || [])) {
+      const existingSubsRes = await pool.query("SELECT id FROM subcategories;");
+      const existingSubIds = existingSubsRes.rows.map(r => r.id);
+      const incomingSubIds = (state.dbSubcategories || []).map(s => s.id);
 
-    const deletedCodes = existingCodes.filter(c => !incomingCodes.includes(c));
-    if (deletedCodes.length > 0) {
-      await pool.query("DELETE FROM coupons WHERE code = ANY($1);", [deletedCodes]);
-    }
+      const deletedSubIds = existingSubIds.filter(id => !incomingSubIds.includes(id));
+      if (deletedSubIds.length > 0) {
+        await pool.query("DELETE FROM subcategories WHERE id = ANY($1);", [deletedSubIds]);
+      }
 
-    for (const coupon of state.coupons || []) {
-      const activeVal = coupon.active !== false;
-      const expDate = coupon.expiration_date ? new Date(coupon.expiration_date) : null;
-      const maxUses = coupon.max_uses !== undefined && coupon.max_uses !== null ? Number(coupon.max_uses) : null;
-      const usesCount = coupon.uses_count !== undefined && coupon.uses_count !== null ? Number(coupon.uses_count) : 0;
-      const discountType = coupon.discount_type || 'percentage';
-      const discountAmount = coupon.discount_amount !== undefined && coupon.discount_amount !== null ? Number(coupon.discount_amount) : 0;
-      await pool.query(
-        "INSERT INTO coupons (code, discount_percent, expiration_date, active, max_uses, uses_count, discount_type, discount_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (code) DO UPDATE SET discount_percent = EXCLUDED.discount_percent, expiration_date = EXCLUDED.expiration_date, active = EXCLUDED.active, max_uses = EXCLUDED.max_uses, uses_count = EXCLUDED.uses_count, discount_type = EXCLUDED.discount_type, discount_amount = EXCLUDED.discount_amount;",
-        [coupon.code, coupon.discount_percent || 0, expDate, activeVal, maxUses, usesCount, discountType, discountAmount]
+      await Promise.all(
+        (state.dbSubcategories || []).map(sub => {
+          const activeVal = sub.active !== false;
+          return pool.query(
+            "INSERT INTO subcategories (id, nombre, categoria_id, active) VALUES ($1, $2, $3, $4) ON CONFLICT (id) DO UPDATE SET nombre = EXCLUDED.nombre, categoria_id = EXCLUDED.categoria_id, active = EXCLUDED.active;",
+            [sub.id, sub.nombre, sub.categoria_id, activeVal]
+          );
+        })
       );
     }
 
-    // 5. Admin credentials
-    if (state.adminCredentials) {
+    // 4. Coupons hard delete logic & upsert (skip if unchanged)
+    if (!prev || JSON.stringify(state.coupons || []) !== JSON.stringify(prev.coupons || [])) {
+      const existingCouponsRes = await pool.query("SELECT code FROM coupons;");
+      const existingCodes = existingCouponsRes.rows.map(r => r.code);
+      const incomingCodes = (state.coupons || []).map(c => c.code);
+
+      const deletedCodes = existingCodes.filter(c => !incomingCodes.includes(c));
+      if (deletedCodes.length > 0) {
+        await pool.query("DELETE FROM coupons WHERE code = ANY($1);", [deletedCodes]);
+      }
+
+      await Promise.all(
+        (state.coupons || []).map(coupon => {
+          const activeVal = coupon.active !== false;
+          const expDate = coupon.expiration_date ? new Date(coupon.expiration_date) : null;
+          const maxUses = coupon.max_uses !== undefined && coupon.max_uses !== null ? Number(coupon.max_uses) : null;
+          const usesCount = coupon.uses_count !== undefined && coupon.uses_count !== null ? Number(coupon.uses_count) : 0;
+          const discountType = coupon.discount_type || 'percentage';
+          const discountAmount = coupon.discount_amount !== undefined && coupon.discount_amount !== null ? Number(coupon.discount_amount) : 0;
+          return pool.query(
+            "INSERT INTO coupons (code, discount_percent, expiration_date, active, max_uses, uses_count, discount_type, discount_amount) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (code) DO UPDATE SET discount_percent = EXCLUDED.discount_percent, expiration_date = EXCLUDED.expiration_date, active = EXCLUDED.active, max_uses = EXCLUDED.max_uses, uses_count = EXCLUDED.uses_count, discount_type = EXCLUDED.discount_type, discount_amount = EXCLUDED.discount_amount;",
+            [coupon.code, coupon.discount_percent || 0, expDate, activeVal, maxUses, usesCount, discountType, discountAmount]
+          );
+        })
+      );
+    }
+
+    // 5. Admin credentials (skip if unchanged)
+    if (state.adminCredentials && (!prev || JSON.stringify(state.adminCredentials) !== JSON.stringify(prev.adminCredentials))) {
       await pool.query(
         "INSERT INTO admin_credentials (username, password_hash, session_token) VALUES ($1, $2, $3) ON CONFLICT (username) DO UPDATE SET password_hash = EXCLUDED.password_hash, session_token = EXCLUDED.session_token;",
         [
@@ -3500,8 +3557,8 @@ async function saveDbStateInternal(state: ShopState): Promise<boolean> {
       }
     }
 
-    // Save manual stock adjustments
-    if (state.stockAdjustments) {
+    // Save manual stock adjustments (skip if unchanged)
+    if (state.stockAdjustments && (!prev || JSON.stringify(state.stockAdjustments) !== JSON.stringify(prev.stockAdjustments || []))) {
       await pool.query(
         "INSERT INTO shop_state (id, state) VALUES ('stock_adjustments', $1) ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state;",
         [JSON.stringify(state.stockAdjustments)]
@@ -3509,11 +3566,11 @@ async function saveDbStateInternal(state: ShopState): Promise<boolean> {
     }
 
     try {
-      lastSavedStoreState = JSON.parse(JSON.stringify(state));
-      // Mantener la caché caliente en memoria con el estado recién guardado para evitar re-consultar a Supabase
-      cachedDbState = JSON.parse(JSON.stringify(state));
+      lastSavedStoreState = buildLastSavedSnapshot(state);
+      cachedDbState = cloneLightValue(state);
       cachedDbStateTime = Date.now();
       currentStoreState = cachedDbState;
+      syncCachesFromFullState(cachedDbState);
     } catch (e) {
       console.error("Error backing up lastSavedStoreState inside saveDbStateInternal:", e);
       invalidateDbCache();
@@ -3780,7 +3837,26 @@ async function initPostgresStore(): Promise<ShopState | null> {
         total_price NUMERIC(10, 2) NOT NULL
       );
       ALTER TABLE public.order_items ADD COLUMN IF NOT EXISTS comision_ml NUMERIC(10, 2) DEFAULT 0.00;
+      ALTER TABLE public.order_items ADD COLUMN IF NOT EXISTS cost_price NUMERIC(10, 2) DEFAULT NULL;
     `);
+
+    // Backfill historical order_items.cost_price non-destructively when product has a real positive cost
+    try {
+      const backfillRes = await pool.query(`
+        UPDATE public.order_items oi
+        SET cost_price = p.precio_compra
+        FROM public.products p
+        WHERE oi.product_id = p.id
+          AND oi.cost_price IS NULL
+          AND p.precio_compra IS NOT NULL
+          AND p.precio_compra > 0;
+      `);
+      if (backfillRes.rowCount && backfillRes.rowCount > 0) {
+        console.log(`✅ Backfilled historical cost_price on ${backfillRes.rowCount} order_items rows.`);
+      }
+    } catch (bfErr) {
+      console.warn("Non-fatal cost_price historical backfill warning:", bfErr);
+    }
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS public.woocommerce_processed_orders (
@@ -4201,13 +4277,19 @@ async function initPostgresStore(): Promise<ShopState | null> {
       );
     `);
 
-    // --- CREATE OPTIMIZED INDEXES FOR HIGH-PERFORMANCE CATALOGUE FETCHES ---
+    // --- CREATE OPTIMIZED INDEXES FOR HIGH-PERFORMANCE CATALOGUE & DASHBOARD FETCHES ---
     await pool.query(`
       CREATE INDEX IF NOT EXISTS idx_products_search ON public.products (active, featured, paused);
       CREATE INDEX IF NOT EXISTS idx_products_category ON public.products (categoria_id, subcategoria_id);
+      CREATE INDEX IF NOT EXISTS idx_product_images_product_order ON public.product_images (product_id, order_index);
       CREATE INDEX IF NOT EXISTS idx_variants_product ON public.product_variants (product_id, active);
+      CREATE INDEX IF NOT EXISTS idx_orders_status_created ON public.orders (current_status, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON public.order_items (order_id);
+      CREATE INDEX IF NOT EXISTS idx_bills_date ON public.bills (date DESC, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_shippings_created ON public.shippings (created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_stock_transfers_product ON public.stock_transfers (product_id);
       CREATE INDEX IF NOT EXISTS idx_admin_tasks_status ON public.admin_tasks (status);
+      CREATE INDEX IF NOT EXISTS idx_admin_tasks_due_date ON public.admin_tasks (due_date, is_priority_today);
       CREATE INDEX IF NOT EXISTS idx_admin_goals_period ON public.admin_goals (period_type, period_value);
     `);
 
@@ -4307,10 +4389,34 @@ async function initPostgresStore(): Promise<ShopState | null> {
       console.error("Error durante migración segura de galerías por variante:", migErr);
     }
 
-    // --- SEED TABLES IF EMPTY ---
-    
+    // --- SEED TABLES IF EMPTY (parallel COUNT checks to minimize cold-boot RTTs) ---
+    const [
+      taskCheck,
+      dayCheck,
+      templateCheck,
+      catCheck,
+      subCheck,
+      adminCheck,
+      settingsCheck,
+      couponCheck,
+      printerCheck,
+      filamentCheck,
+      prodCheck
+    ] = await Promise.all([
+      pool.query("SELECT COUNT(*) FROM public.admin_tasks;"),
+      pool.query("SELECT COUNT(*) FROM public.admin_day_focus;"),
+      pool.query("SELECT COUNT(*) FROM public.admin_weekly_template_tasks;"),
+      pool.query("SELECT COUNT(*) FROM categories;"),
+      pool.query("SELECT COUNT(*) FROM subcategories;"),
+      pool.query("SELECT COUNT(*) FROM admin_credentials;"),
+      pool.query("SELECT COUNT(*) FROM shop_state WHERE id = 'settings';"),
+      pool.query("SELECT COUNT(*) FROM coupons;"),
+      pool.query("SELECT COUNT(*) FROM public.printers;"),
+      pool.query("SELECT COUNT(*) FROM public.filaments;"),
+      pool.query("SELECT COUNT(*) FROM public.products;")
+    ]);
+
     // Seed initial admin tasks if empty
-    const taskCheck = await pool.query("SELECT COUNT(*) FROM public.admin_tasks;");
     if (parseInt(taskCheck.rows[0].count) === 0) {
       console.log("Seeding admin_tasks Table...");
       await pool.query(`
@@ -4322,7 +4428,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed default day focuses if empty
-    const dayCheck = await pool.query("SELECT COUNT(*) FROM public.admin_day_focus;");
     if (parseInt(dayCheck.rows[0].count) === 0) {
       console.log("Seeding admin_day_focus Table...");
       const days = [
@@ -4343,7 +4448,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed default weekly template tasks if empty
-    const templateCheck = await pool.query("SELECT COUNT(*) FROM public.admin_weekly_template_tasks;");
     if (parseInt(templateCheck.rows[0].count) === 0) {
       console.log("Seeding admin_weekly_template_tasks Table with programmed weekly tasks...");
       for (const tpl of DEFAULT_WEEKLY_TEMPLATE_TASKS) {
@@ -4368,7 +4472,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed categories
-    const catCheck = await pool.query("SELECT COUNT(*) FROM categories;");
     if (parseInt(catCheck.rows[0].count) === 0) {
       console.log("Seeding categories Table...");
       for (const cat of DEFAULT_SHOP_STATE.dbCategories || []) {
@@ -4380,7 +4483,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed subcategories
-    const subCheck = await pool.query("SELECT COUNT(*) FROM subcategories;");
     if (parseInt(subCheck.rows[0].count) === 0) {
       console.log("Seeding subcategories Table...");
       for (const sub of DEFAULT_SHOP_STATE.dbSubcategories || []) {
@@ -4392,7 +4494,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed admin credentials
-    const adminCheck = await pool.query("SELECT COUNT(*) FROM admin_credentials;");
     if (parseInt(adminCheck.rows[0].count) === 0) {
       console.log("Seeding admin credentials Table...");
       const seedUsername = process.env.ADMIN_USERNAME || "Juem";
@@ -4405,7 +4506,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed settings JSON inside shop_state
-    const settingsCheck = await pool.query("SELECT COUNT(*) FROM shop_state WHERE id = 'settings';");
     if (parseInt(settingsCheck.rows[0].count) === 0) {
       console.log("Seeding settings inside shop_state...");
       await pool.query(
@@ -4415,7 +4515,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed coupons table if empty
-    const couponCheck = await pool.query("SELECT COUNT(*) FROM coupons;");
     if (parseInt(couponCheck.rows[0].count) === 0) {
       console.log("Seeding default coupons...");
       await pool.query(`
@@ -4440,7 +4539,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
       ON CONFLICT (id) DO NOTHING;
     `);
 
-    const printerCheck = await pool.query("SELECT COUNT(*) FROM public.printers;");
     if (parseInt(printerCheck.rows[0].count) === 0) {
       console.log("Seeding default 3D printers...");
       await pool.query(`
@@ -4452,7 +4550,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
       `);
     }
 
-    const filamentCheck = await pool.query("SELECT COUNT(*) FROM public.filaments;");
     if (parseInt(filamentCheck.rows[0].count) === 0) {
       console.log("Seeding default 3D filaments...");
       await pool.query(`
@@ -4467,7 +4564,6 @@ async function initPostgresStore(): Promise<ShopState | null> {
     }
 
     // Seed products table ONLY if table is completely empty (no previous products at all)
-    const prodCheck = await pool.query("SELECT COUNT(*) FROM public.products;");
     if (parseInt(prodCheck.rows[0].count) === 0) {
       console.log("Seeding products...");
       for (const prod of DEFAULT_SHOP_STATE.products || []) {
@@ -4724,10 +4820,18 @@ async function startServer() {
         sessionToken
       };
 
-      try {
-        await saveAdminCredentialsOnly(nextCreds);
-      } catch (e) {
-        console.error("Error al persistir credenciales de admin:", e);
+      const credsUnchanged =
+        creds &&
+        creds.username === nextCreds.username &&
+        creds.passwordHash === nextCreds.passwordHash &&
+        creds.sessionToken === nextCreds.sessionToken;
+
+      if (!credsUnchanged) {
+        try {
+          await saveAdminCredentialsOnly(nextCreds);
+        } catch (e) {
+          console.error("Error al persistir credenciales de admin:", e);
+        }
       }
 
       res.json({
@@ -5655,6 +5759,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
       };
       cachedPublicStorePayload = null;
+      cachedAdminStorePayload = null;
       if (isAdminRequest) {
         try {
           fs.writeFileSync(STORE_FILE, JSON.stringify(currentStoreState, null, 2), "utf-8");
@@ -5684,10 +5789,11 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       return res.json(cachedPublicStorePayload);
     }
 
-    const { products: sanitizedAdminProducts } = sanitizeProductsImages(currentStoreState.products);
-    res.json({
+    if (cachedAdminStorePayload && cachedDbState === currentStoreState) {
+      return res.json(cachedAdminStorePayload);
+    }
+    return res.json({
       ...currentStoreState,
-      products: sanitizedAdminProducts,
       isAdminScope: true
     });
   });
@@ -6864,9 +6970,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     try {
       const pool = getDbPool();
       if (pool && !dbUnavailable) {
-        // Force refresh state from SQL
-        invalidateDbCache();
-        const dbState = await getDbState(true);
+        const forceRefresh = req.query.refresh === "true";
+        const dbState = await getDbState(forceRefresh);
         currentStoreState = dbState;
       }
       res.json({ success: true, orders: currentStoreState.orders || [] });
@@ -6905,15 +7010,19 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const pool = getDbPool();
       if (pool && !dbUnavailable) {
         const transfersRes = await pool.query(`
-          SELECT id, transfer_code, batch_id, product_id, product_name, sku, image_url, variant_id, variant_name, quantity, from_deposito, to_deposito, created_at 
-          FROM public.stock_transfers 
-          ORDER BY created_at DESC;
+          SELECT st.id, st.transfer_code, st.batch_id, st.product_id, st.product_name, st.sku,
+                 CASE WHEN st.image_url LIKE 'data:%' THEN COALESCE(p.image_url, '') ELSE st.image_url END AS image_url,
+                 st.variant_id, st.variant_name, st.quantity, st.from_deposito, st.to_deposito, st.created_at
+          FROM public.stock_transfers st
+          LEFT JOIN public.products p ON st.product_id ~ '^[0-9]+$' AND st.product_id::int = p.id
+          ORDER BY st.created_at DESC;
         `);
         const transfers = transfersRes.rows.map(row => {
           let rawCode = row.transfer_code;
           if (!rawCode || rawCode === 'TRF-20260912-0001' || rawCode.startsWith('TRF-TRANS-')) {
             rawCode = 'TRF-0001';
           }
+          const cleanImg = row.image_url && !String(row.image_url).startsWith("data:") ? row.image_url : undefined;
           return {
             id: row.id,
             transferCode: rawCode,
@@ -6921,7 +7030,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             productId: row.product_id,
             productName: row.product_name,
             sku: row.sku || undefined,
-            imageUrl: row.image_url || undefined,
+            imageUrl: cleanImg,
             variantId: row.variant_id || undefined,
             variantName: row.variant_name || undefined,
             quantity: Number(row.quantity),
@@ -8535,65 +8644,40 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
   // PLANIFICACIÓN & OBJETIVOS MODULE ENDPOINTS
   // ==========================================
 
-  // Helper to compute sales and profit for date range
-  async function computeSalesAndProfit(pool: any, startDate: string, endDate: string) {
-    const ordersRes = await pool.query(`
-      SELECT o.id, o.subtotal, o.discount_amount, o.total, o.created_at, o.canal, o.shipping_cost, o.deposito_origen
-      FROM public.orders o
-      WHERE o.current_status = 'pago_aprobado'
-        AND o.created_at >= $1 AND o.created_at < $2;
-    `, [startDate, endDate]);
-
-    const orderIds = ordersRes.rows.map((o: any) => o.id);
-    let orderItems: any[] = [];
-    if (orderIds.length > 0) {
-      const itemsRes = await pool.query(`
-        SELECT oi.order_id, oi.product_id, oi.quantity, oi.unit_price
-        FROM public.order_items oi
-        WHERE oi.order_id = ANY($1);
-      `, [orderIds]);
-      orderItems = itemsRes.rows;
-    }
-
-    const prodsRes = await pool.query(`
-      SELECT id, name, precio_compra, comision_ml, stock, is_3d, active, created_at, category, description
-      FROM public.products;
-    `);
-    const productsMap = new Map();
-    for (const p of prodsRes.rows) {
-      productsMap.set(String(p.id), p);
-    }
-
+  // Helper to compute sales and profit for date range in-memory using the unified JUEM financial engine
+  function computeSalesAndProfitFromState(
+    state: ShopState,
+    lookup: ReturnType<typeof buildProductLookup>,
+    startDateMs: number,
+    endDateMs: number
+  ) {
+    let salesCount = 0;
     let totalFacturado = 0;
-    let totalCost = 0;
-    let totalComisionML = 0;
+    let totalCMV = 0;
+    let totalComisiones = 0;
+    let totalGananciaNeta = 0;
     let itemsSold = 0;
 
-    for (const o of ordersRes.rows) {
-      const subtotal = parseFloat(o.subtotal) || 0;
-      const discount = parseFloat(o.discount_amount) || 0;
-      const priceProducts = subtotal - discount;
-      totalFacturado += priceProducts;
+    for (const o of state.orders || []) {
+      if (o.status !== "pago_aprobado") continue;
+      const orderTs = o.createdAt ? new Date(o.createdAt).getTime() : 0;
+      if (orderTs < startDateMs || orderTs >= endDateMs) continue;
 
-      const items = orderItems.filter((i: any) => i.order_id === o.id);
-      for (const it of items) {
-        const q = parseInt(it.quantity) || 1;
-        itemsSold += q;
-        const prod = productsMap.get(String(it.product_id));
-        const cost = parseFloat(prod?.precio_compra) || 0;
-        totalCost += q * cost;
-        if (o.canal && o.canal.toLowerCase() === "mercado libre") {
-          const comm = parseFloat(prod?.comision_ml) || 0;
-          totalComisionML += q * comm;
-        }
-      }
+      const calc = calculateOrderFinancials(o, lookup);
+      salesCount += 1;
+      totalFacturado += calc.productSalesNet;
+      totalCMV += calc.cmv;
+      totalComisiones += calc.totalCommissions;
+      totalGananciaNeta += calc.netOperatingProfit;
+      itemsSold += calc.unitsCount;
     }
 
-    const gananciaNeta = totalFacturado - totalCost - totalComisionML;
     return {
-      salesCount: ordersRes.rows.length,
+      salesCount,
       facturado: Math.round(totalFacturado),
-      gananciaNeta: Math.round(gananciaNeta),
+      cmv: Math.round(totalCMV),
+      comisiones: Math.round(totalComisiones),
+      gananciaNeta: Math.round(totalGananciaNeta),
       itemsSold
     };
   }
@@ -8611,136 +8695,124 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         return res.status(503).json({ success: false, message: "Base de datos no disponible temporalmente." });
       }
 
-      // Selected month or current (e.g. "2026-09")
       const now = new Date();
       const currentYear = now.getFullYear();
       const currentMonthNum = now.getMonth() + 1;
       const currentMonthStr = `${currentYear}-${String(currentMonthNum).padStart(2, "0")}`;
       const monthParam = (req.query.month as string) || currentMonthStr;
 
-      // Automatically ensure current week is initialized with programmed tasks (or on Mondays)
       const weekOffsetParam = parseInt(req.query.weekOffset as string, 10) || 0;
       let targetPlanningDate = new Date();
       if (weekOffsetParam !== 0) {
         targetPlanningDate = new Date(Date.now() + weekOffsetParam * 7 * 86400000);
       }
-      const syncInfo = await syncWeeklyProgrammedTasks(targetPlanningDate, false).catch(err => {
-        console.warn("Failed to sync weekly tasks quietly:", err);
-        return null;
-      });
 
-      // Determine date ranges for requested month
       const [mYear, mMonth] = monthParam.split("-").map(Number);
-      const startOfMonth = new Date(Date.UTC(mYear, mMonth - 1, 1)).toISOString();
+      const startOfMonthMs = Date.UTC(mYear, mMonth - 1, 1);
       const nextMYear = mMonth === 12 ? mYear + 1 : mYear;
       const nextMMonth = mMonth === 12 ? 1 : mMonth + 1;
-      const endOfMonth = new Date(Date.UTC(nextMYear, nextMMonth - 1, 1)).toISOString();
+      const endOfMonthMs = Date.UTC(nextMYear, nextMMonth - 1, 1);
 
-      // Previous month range
       const prevMYear = mMonth === 1 ? mYear - 1 : mYear;
       const prevMMonth = mMonth === 1 ? 12 : mMonth - 1;
-      const startOfPrevMonth = new Date(Date.UTC(prevMYear, prevMMonth - 1, 1)).toISOString();
-      const endOfPrevMonth = startOfMonth;
+      const startOfPrevMonthMs = Date.UTC(prevMYear, prevMMonth - 1, 1);
+      const endOfPrevMonthMs = startOfMonthMs;
 
-      // Current week range (Monday 00:00:00 to Sunday 23:59:59 UTC, with weekOffset support)
-      const dayOfWeek = now.getUTCDay(); // 0 is Sunday, 1 is Monday...
+      const dayOfWeek = now.getUTCDay();
       const diffToMonday = (dayOfWeek === 0 ? -6 : 1) - dayOfWeek;
       const monday = new Date(now);
       monday.setUTCDate(now.getUTCDate() + diffToMonday);
       monday.setUTCHours(0, 0, 0, 0);
-
       if (weekOffsetParam !== 0) {
         monday.setUTCDate(monday.getUTCDate() + weekOffsetParam * 7);
       }
-
       const nextMonday = new Date(monday);
       nextMonday.setUTCDate(monday.getUTCDate() + 7);
+      const startOfWeekMs = monday.getTime();
+      const endOfWeekMs = nextMonday.getTime();
 
-      const startOfWeek = monday.toISOString();
-      const endOfWeek = nextMonday.toISOString();
-
-      // Today string
       const todayStr = (req.query.date as string) || now.toISOString().substring(0, 10);
 
-      // Compute metrics in parallel
-      const [monthMetrics, prevMonthMetrics, weekMetrics] = await Promise.all([
-        computeSalesAndProfit(pool, startOfMonth, endOfMonth),
-        computeSalesAndProfit(pool, startOfPrevMonth, endOfPrevMonth),
-        computeSalesAndProfit(pool, startOfWeek, endOfWeek)
+      // Run all planning fetches + cached state in 1 parallel batch
+      const [
+        syncInfo,
+        planningStoreState,
+        totalDbProdsRes,
+        goalsRes,
+        tasksRes,
+        dayFocusRes
+      ] = await Promise.all([
+        syncWeeklyProgrammedTasks(targetPlanningDate, false).catch(err => {
+          console.warn("Failed to sync weekly tasks quietly:", err);
+          return null;
+        }),
+        getDbState(),
+        pool.query("SELECT COUNT(*) as cnt FROM public.products;"),
+        pool.query(`
+          SELECT id, title, description, category, area, period_type, period_value, 
+                 to_char(due_date, 'YYYY-MM-DD') as due_date, 
+                 target_value, current_value, unit, status, priority, is_automatic, auto_metric,
+                 created_at, updated_at
+          FROM public.admin_goals
+          ORDER BY priority DESC, created_at ASC;
+        `),
+        pool.query(`
+          SELECT id, title, description, type, priority, status, category, 
+                 to_char(due_date, 'YYYY-MM-DD') as due_date, 
+                 due_time, area, is_priority_today, goal_id,
+                 created_at, updated_at 
+          FROM public.admin_tasks 
+          ORDER BY is_priority_today DESC, due_date ASC NULLS LAST, created_at DESC;
+        `),
+        pool.query("SELECT id, day_name, focus_title, color FROM public.admin_day_focus ORDER BY id;")
       ]);
 
-      // Catalog metrics
-      const prodsCountRes = await pool.query(`
-        SELECT 
-          COUNT(*) as total_prods,
-          SUM(CASE WHEN active = true THEN 1 ELSE 0 END) as active_prods,
-          SUM(CASE WHEN is_3d = true OR LOWER(name) LIKE '%3d%' OR LOWER(category) LIKE '%3d%' THEN 1 ELSE 0 END) as prods_3d,
-          SUM(COALESCE(stock, 0)) as total_stock,
-          SUM(CASE WHEN stock <= 5 AND active = true THEN 1 ELSE 0 END) as low_stock_count,
-          SUM(CASE WHEN stock = 0 AND active = true THEN 1 ELSE 0 END) as out_of_stock_count
-        FROM public.products;
-      `);
-      const row = prodsCountRes.rows[0];
+      const lookup = buildProductLookup(planningStoreState.products || [], planningStoreState.historicalProductCosts);
+      const monthMetrics = computeSalesAndProfitFromState(planningStoreState, lookup, startOfMonthMs, endOfMonthMs);
+      const prevMonthMetrics = computeSalesAndProfitFromState(planningStoreState, lookup, startOfPrevMonthMs, endOfPrevMonthMs);
+      const weekMetrics = computeSalesAndProfitFromState(planningStoreState, lookup, startOfWeekMs, endOfWeekMs);
+
+      const activeProds = (planningStoreState.products || []).filter((p: any) => p.active !== false);
+      const lowThreshold = typeof (planningStoreState.settings as any)?.lowStockThreshold === "number"
+        ? (planningStoreState.settings as any).lowStockThreshold
+        : 5;
+      const invMetrics = calculateInventoryMetrics(activeProds, lowThreshold);
       const catalogMetrics = {
-        totalProducts: parseInt(row.total_prods) || 0,
-        activeProducts: parseInt(row.active_prods) || 0,
-        products3D: parseInt(row.prods_3d) || 0,
-        totalStock: parseInt(row.total_stock) || 0,
-        lowStockCount: parseInt(row.low_stock_count) || 0,
-        outOfStockCount: parseInt(row.out_of_stock_count) || 0
+        totalProducts: parseInt(totalDbProdsRes.rows[0]?.cnt) || invMetrics.activeProductsCount,
+        activeProducts: invMetrics.activeProductsCount,
+        physicalProducts: invMetrics.physicalProductsCount,
+        comboProducts: invMetrics.comboCount,
+        products3D: invMetrics.products3DCount,
+        totalStock: invMetrics.physicalUnits,
+        stockPinamar: invMetrics.stockPinamar,
+        stockMontevideo: invMetrics.stockMontevideo,
+        inventoryCostValue: invMetrics.inventoryCostValue,
+        inventoryRetailValue: invMetrics.inventoryRetailValue,
+        lowStockCount: invMetrics.lowStockCount,
+        outOfStockCount: invMetrics.outOfStockCount
       };
 
-      // Fetch goals & dynamically synchronize automatic goals
-      const goalsRes = await pool.query(`
-        SELECT id, title, description, category, area, period_type, period_value, 
-               to_char(due_date, 'YYYY-MM-DD') as due_date, 
-               target_value, current_value, unit, status, priority, is_automatic, auto_metric,
-               created_at, updated_at
-        FROM public.admin_goals
-        ORDER BY priority DESC, created_at ASC;
-      `);
-
       const goals = [];
+      const goalUpdates: Promise<any>[] = [];
       for (const g of goalsRes.rows) {
-        let curVal = parseFloat(g.current_value) || 0;
+        const storedVal = parseFloat(g.current_value) || 0;
+        let curVal = storedVal;
         let stat = g.status;
         const target = parseFloat(g.target_value) || 0;
 
         if (g.is_automatic && g.auto_metric) {
           switch (g.auto_metric) {
-            case "ventas_mes":
-              curVal = monthMetrics.salesCount;
-              break;
-            case "facturacion_mes":
-              curVal = monthMetrics.facturado;
-              break;
-            case "ganancia_mes":
-              curVal = monthMetrics.gananciaNeta;
-              break;
-            case "productos_vendidos_mes":
-              curVal = monthMetrics.itemsSold;
-              break;
-            case "productos_publicados":
-              curVal = catalogMetrics.activeProducts;
-              break;
-            case "productos_3d":
-              curVal = catalogMetrics.products3D;
-              break;
-            case "stock_total":
-              curVal = catalogMetrics.totalStock;
-              break;
-            case "stock_quiebre":
-              curVal = catalogMetrics.outOfStockCount;
-              break;
-            case "ventas_semana":
-              curVal = weekMetrics.salesCount;
-              break;
-            case "facturacion_semana":
-              curVal = weekMetrics.facturado;
-              break;
-            case "ganancia_semana":
-              curVal = weekMetrics.gananciaNeta;
-              break;
+            case "ventas_mes": curVal = monthMetrics.salesCount; break;
+            case "facturacion_mes": curVal = monthMetrics.facturado; break;
+            case "ganancia_mes": curVal = monthMetrics.gananciaNeta; break;
+            case "productos_vendidos_mes": curVal = monthMetrics.itemsSold; break;
+            case "productos_publicados": curVal = catalogMetrics.activeProducts; break;
+            case "productos_3d": curVal = catalogMetrics.products3D; break;
+            case "stock_total": curVal = catalogMetrics.totalStock; break;
+            case "stock_quiebre": curVal = catalogMetrics.outOfStockCount; break;
+            case "ventas_semana": curVal = weekMetrics.salesCount; break;
+            case "facturacion_semana": curVal = weekMetrics.facturado; break;
+            case "ganancia_semana": curVal = weekMetrics.gananciaNeta; break;
           }
 
           if (stat !== "cancelado") {
@@ -8751,11 +8823,15 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             }
           }
 
-          // Sync back to db quietly
-          await pool.query(
-            "UPDATE public.admin_goals SET current_value = $1, status = $2, updated_at = NOW() WHERE id = $3;",
-            [curVal, stat, g.id]
-          );
+          // Only write to DB when current_value or status actually changed
+          if (Math.abs(curVal - storedVal) > 0.001 || stat !== g.status) {
+            goalUpdates.push(
+              pool.query(
+                "UPDATE public.admin_goals SET current_value = $1, status = $2, updated_at = NOW() WHERE id = $3;",
+                [curVal, stat, g.id]
+              )
+            );
+          }
         }
 
         goals.push({
@@ -8778,16 +8854,10 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           updatedAt: g.updated_at
         });
       }
+      if (goalUpdates.length > 0) {
+        await Promise.all(goalUpdates);
+      }
 
-      // Fetch tasks
-      const tasksRes = await pool.query(`
-        SELECT id, title, description, type, priority, status, category, 
-               to_char(due_date, 'YYYY-MM-DD') as due_date, 
-               due_time, area, is_priority_today, goal_id,
-               created_at, updated_at 
-        FROM public.admin_tasks 
-        ORDER BY is_priority_today DESC, due_date ASC NULLS LAST, created_at DESC;
-      `);
       const tasks = tasksRes.rows.map(r => ({
         id: r.id,
         title: r.title,
@@ -8805,22 +8875,16 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         updatedAt: r.updated_at
       }));
 
-      // Filter tasks for today
       const tasksToday = tasks.filter(t => !t.dueDate || t.dueDate === todayStr);
       const prioritiesToday = tasks.filter(t => t.isPriorityToday && (!t.dueDate || t.dueDate === todayStr));
-
-      // Month goals vs week goals
       const monthGoals = goals.filter(g => g.periodType === "month");
       const weekGoals = goals.filter(g => g.periodType === "week");
 
-      // Monthly sales goal target (find goal with auto_metric = 'facturacion_mes' or category = 'facturacion')
       const salesGoal = monthGoals.find(g => g.autoMetric === "facturacion_mes" || g.category === "facturacion") || {
         targetValue: 50000,
         currentValue: monthMetrics.facturado
       };
 
-      // Day focuses
-      const dayFocusRes = await pool.query("SELECT id, day_name, focus_title, color FROM public.admin_day_focus ORDER BY id;");
       const dayFocus = dayFocusRes.rows.map(r => ({
         id: r.id,
         dayName: r.day_name,
@@ -11083,13 +11147,18 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
       const orderId = orderRes.rows[0].id;
 
-      // Insert order items
+      // Insert order items preserving canonical 3D Calculator cost breakdown
       for (const item of itemsRes.rows) {
+        const breakdown = typeof item.internal_cost_breakdown === "string"
+          ? (() => { try { return JSON.parse(item.internal_cost_breakdown); } catch { return {}; } })()
+          : (item.internal_cost_breakdown || {});
+        const unitRealCost = Number(breakdown?.unitRealCost || 0);
+        const persistedCost = unitRealCost > 0 ? unitRealCost : null;
         await client.query(`
           INSERT INTO public.order_items (
-            order_id, product_name, sku, unit_price, quantity, total_price
+            order_id, product_name, sku, unit_price, quantity, total_price, cost_price
           ) VALUES (
-            $1, $2, $3, $4, $5, $6
+            $1, $2, $3, $4, $5, $6, $7
           );
         `, [
           orderId,
@@ -11097,7 +11166,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           item.internal_code || null,
           parseFloat(item.unit_price) || 0,
           parseInt(item.quantity) || 1,
-          parseFloat(item.subtotal_price) || 0
+          parseFloat(item.subtotal_price) || 0,
+          persistedCost
         ]);
       }
 
@@ -11324,8 +11394,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         );
         generatedId = insertRes.rows[0].id;
         
-        // Refresh state
-        invalidateDbCache();
+        // Refresh state (envíos no alteran catálogo público)
+        invalidateDbCache("admin_only");
         const dbState = await getDbState(true);
         currentStoreState = dbState;
       } else {
@@ -11421,8 +11491,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           [ordNum, custName, custPhone, delHours, delAddress, comms, brch, cost, stat, ordId, id]
         );
         
-        // Refresh state
-        invalidateDbCache();
+        // Refresh state (envíos no alteran catálogo público)
+        invalidateDbCache("admin_only");
         const dbState = await getDbState(true);
         currentStoreState = dbState;
       } else {
@@ -11467,8 +11537,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       if (pool && !dbUnavailable) {
         await pool.query("DELETE FROM public.shippings WHERE id = $1;", [id]);
         
-        // Refresh state
-        invalidateDbCache();
+        // Refresh state (envíos no alteran catálogo público)
+        invalidateDbCache("admin_only");
         const dbState = await getDbState(true);
         currentStoreState = dbState;
       } else {
@@ -11509,8 +11579,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             [id, name, address, contact]
           );
         }
-        // Refresh state
-        invalidateDbCache();
+        // Refresh state (orígenes de envío no alteran catálogo público)
+        invalidateDbCache("admin_only");
         const dbState = await getDbState(true);
         currentStoreState = dbState;
       } else {
@@ -11593,6 +11663,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const officialState = await getDbState();
       const officialProducts = officialState.products || [];
       const officialCoupons = officialState.coupons || [];
+      const officialLookup = buildProductLookup(officialProducts, officialState.historicalProductCosts);
+      const isMLChannel = isMercadoLibreChannel(sanitizedCanal);
 
       let serverSubtotal = 0;
       const verifiedItems = [];
@@ -11611,6 +11683,10 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                 name: row.name,
                 price: Number(row.price),
                 stock: Number(row.stock || 0),
+                precioCompra: row.precio_compra !== null && row.precio_compra !== undefined ? Number(row.precio_compra) : undefined,
+                comisionML: row.comision_ml !== null && row.comision_ml !== undefined ? Number(row.comision_ml) : undefined,
+                isCombo: row.is_combo === true,
+                comboComponents: Array.isArray(row.combo_components) ? row.combo_components : (typeof row.combo_components === "string" ? JSON.parse(row.combo_components) : []),
                 variants: []
               };
             }
@@ -11626,6 +11702,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             name: item.productName || "Artículo",
             price: Number(item.unitPrice) || 0,
             stock: 999,
+            precioCompra: item.costPrice !== undefined && Number(item.costPrice) > 0 ? Number(item.costPrice) : undefined,
             variants: []
           };
         }
@@ -11663,9 +11740,23 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         const itemTot = Number((correctUnitPrice * qty).toFixed(2));
         serverSubtotal = Number((serverSubtotal + itemTot).toFixed(2));
 
-        const commML = (isAdmin && item.comisionML !== undefined && !isNaN(Number(item.comisionML)))
-          ? Number(item.comisionML)
-          : Number((dbProd as any).comisionML || (dbProd as any).comision_ml || 0);
+        // Only record Mercado Libre commission when channel is strictly Mercado Libre
+        const commML = isMLChannel
+          ? ((isAdmin && item.comisionML !== undefined && !isNaN(Number(item.comisionML)))
+              ? Number(item.comisionML)
+              : Number((dbProd as any).comisionML || (dbProd as any).comision_ml || 0))
+          : 0;
+
+        // Snapshot canonical unit cost (preserving historical cost at moment of sale)
+        let resolvedCostPrice: number | null = null;
+        if (isAdmin && item.costPrice !== undefined && item.costPrice !== null && Number(item.costPrice) > 0) {
+          resolvedCostPrice = Number(item.costPrice);
+        } else if (Number((dbProd as any).precioCompra || (dbProd as any).precio_compra || 0) > 0) {
+          resolvedCostPrice = Number((dbProd as any).precioCompra || (dbProd as any).precio_compra);
+        } else if (dbProd.isCombo && dbProd.comboComponents?.length > 0) {
+          const comboCost = computeComboCostFromLookup(dbProd.comboComponents, officialLookup);
+          if (comboCost > 0) resolvedCostPrice = comboCost;
+        }
 
         verifiedItems.push({
           productId: dbProd.id,
@@ -11677,7 +11768,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           unitPrice: correctUnitPrice,
           quantity: qty,
           totalPrice: itemTot,
-          comisionML: commML
+          comisionML: commML,
+          costPrice: resolvedCostPrice
         });
       }
 
@@ -11789,8 +11881,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             const cleanVariantId = isUuid(item.variantId) ? item.variantId : null;
             const cleanProductId = (!isNaN(Number(item.productId)) && Number(item.productId) > 0) ? parseInt(String(item.productId), 10) : null;
             await client.query(`
-              INSERT INTO public.order_items (order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml)
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
+              INSERT INTO public.order_items (order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml, cost_price)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
             `, [
               orderId,
               cleanProductId,
@@ -11802,7 +11894,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
               item.unitPrice,
               item.quantity,
               item.totalPrice,
-              Number(item.comisionML || 0)
+              Number(item.comisionML || 0),
+              item.costPrice !== null && item.costPrice !== undefined ? Number(item.costPrice) : null
             ]);
           }
 
@@ -11886,7 +11979,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             unitPrice: i.unitPrice,
             quantity: i.quantity,
             totalPrice: i.totalPrice,
-            comisionML: Number(i.comisionML || 0)
+            comisionML: Number(i.comisionML || 0),
+            costPrice: i.costPrice !== null && i.costPrice !== undefined ? Number(i.costPrice) : undefined
           }))
         };
 
@@ -11987,14 +12081,37 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     const officialState = await getDbState();
     const officialProducts = officialState.products || [];
     const officialCoupons = officialState.coupons || [];
+    const officialLookup = buildProductLookup(officialProducts, officialState.historicalProductCosts);
+    const isMLChannel = isMercadoLibreChannel(sanitizedCanal);
+    const existingOrder = (officialState.orders || []).find((o: any) => o.id === id);
 
+    const pool = getDbPool();
     let serverSubtotal = 0;
     const verifiedItems = [];
 
     for (const item of items) {
-      const dbProd = officialProducts.find(p => Number(p.id) === Number(item.productId));
+      let dbProd: any = officialProducts.find(p => String(p.id) === String(item.productId) || (Number(p.id) === Number(item.productId) && !isNaN(Number(item.productId))));
+      if (!dbProd && pool && !dbUnavailable) {
+        try {
+          const pCheck = await pool.query("SELECT * FROM public.products WHERE id = $1;", [Number(item.productId) || 0]);
+          if (pCheck.rows.length > 0) {
+            const row = pCheck.rows[0];
+            dbProd = {
+              id: String(row.id),
+              name: row.name,
+              price: Number(row.price),
+              precioCompra: row.precio_compra !== null && row.precio_compra !== undefined ? Number(row.precio_compra) : undefined,
+              comisionML: row.comision_ml !== null && row.comision_ml !== undefined ? Number(row.comision_ml) : undefined,
+              isCombo: row.is_combo === true,
+              comboComponents: Array.isArray(row.combo_components) ? row.combo_components : (typeof row.combo_components === "string" ? JSON.parse(row.combo_components) : [])
+            };
+          }
+        } catch (e) {
+          // ignore DB fallback lookup error
+        }
+      }
       if (!dbProd) {
-        return res.status(400).json({ success: false, message: `El producto con ID '${item.productId}' ya no está disponible en la tienda.` });
+        return res.status(400).json({ success: false, message: `El producto con ID '${item.productId}' no fue encontrado en la base de datos.` });
       }
 
       let correctUnitPrice = Number(item.unitPrice !== undefined ? item.unitPrice : dbProd.price);
@@ -12004,21 +12121,40 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const itemTot = Number((correctUnitPrice * qty).toFixed(2));
       serverSubtotal = Number((serverSubtotal + itemTot).toFixed(2));
 
-      const commML = item.comisionML !== undefined && !isNaN(Number(item.comisionML))
-        ? Number(item.comisionML)
-        : Number((dbProd as any).comisionML || (dbProd as any).comision_ml || 0);
+      const commML = isMLChannel
+        ? (item.comisionML !== undefined && !isNaN(Number(item.comisionML))
+            ? Number(item.comisionML)
+            : Number((dbProd as any).comisionML || (dbProd as any).comision_ml || 0))
+        : 0;
+
+      const prevOrderItem = (existingOrder?.items || []).find((oi: any) =>
+        String(oi.productId) === String(item.productId) &&
+        (!item.variantId || String(oi.variantId) === String(item.variantId))
+      );
+
+      let resolvedCostPrice: number | null = null;
+      if (item.costPrice !== undefined && item.costPrice !== null && Number(item.costPrice) > 0) {
+        resolvedCostPrice = Number(item.costPrice);
+      } else if (prevOrderItem?.costPrice !== undefined && prevOrderItem?.costPrice !== null && Number(prevOrderItem.costPrice) > 0) {
+        resolvedCostPrice = Number(prevOrderItem.costPrice);
+      } else if (Number((dbProd as any).precioCompra || 0) > 0) {
+        resolvedCostPrice = Number((dbProd as any).precioCompra);
+      } else if (dbProd.isCombo && dbProd.comboComponents?.length > 0) {
+        const comboCost = computeComboCostFromLookup(dbProd.comboComponents, officialLookup);
+        if (comboCost > 0) resolvedCostPrice = comboCost;
+      }
 
       verifiedItems.push({
         productId: dbProd.id,
         variantId: activeVariantId || null,
-        productName: dbProd.name,
+        productName: item.productName || dbProd.name,
         sku: item.sku || null,
         sizeSelected: item.sizeSelected || null,
         colorSelected: item.colorSelected || null,
         unitPrice: correctUnitPrice,
         quantity: qty,
         totalPrice: itemTot,
-        costPrice: Number(dbProd.precioCompra || 0),
+        costPrice: resolvedCostPrice,
         comisionML: commML
       });
     }
@@ -12043,10 +12179,10 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     }
 
     const verifiedShippingCost = Number(shippingCost || 0);
-    const serverTotal = Number(Math.max(0, serverSubtotal - serverDiscountAmount + verifiedShippingCost).toFixed(2));
+    const preservedSurchargeAmount = Number(existingOrder?.surchargeAmount || 0);
+    const serverTotal = Number(Math.max(0, serverSubtotal - serverDiscountAmount + verifiedShippingCost + preservedSurchargeAmount).toFixed(2));
 
     try {
-      const pool = getDbPool();
       if (pool && !dbUnavailable) {
         const client = await pool.connect();
         try {
@@ -12096,17 +12232,18 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           // Clear existing order items
           await client.query("DELETE FROM public.order_items WHERE order_id = $1;", [id]);
 
-          // Insert edited items
+          // Insert edited items preserving cost_price
           const isUuid = (val: any) => typeof val === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
 
           for (const item of verifiedItems) {
             const cleanVariantId = isUuid(item.variantId) ? item.variantId : null;
+            const cleanProductId = (!isNaN(Number(item.productId)) && Number(item.productId) > 0) ? parseInt(String(item.productId), 10) : null;
             await client.query(`
-              INSERT INTO public.order_items (order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml)
-              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11);
+              INSERT INTO public.order_items (order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml, cost_price)
+              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12);
             `, [
               id,
-              item.productId,
+              cleanProductId,
               cleanVariantId,
               item.productName,
               item.sku || null,
@@ -12115,7 +12252,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
               item.unitPrice,
               item.quantity,
               item.totalPrice,
-              Number(item.comisionML || 0)
+              Number(item.comisionML || 0),
+              item.costPrice !== null && item.costPrice !== undefined ? Number(item.costPrice) : null
             ]);
           }
 
@@ -12177,7 +12315,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                   unitPrice: i.unitPrice,
                   quantity: i.quantity,
                   totalPrice: i.totalPrice,
-                  comisionML: Number(i.comisionML || 0)
+                  comisionML: Number(i.comisionML || 0),
+                  costPrice: i.costPrice !== null && i.costPrice !== undefined ? Number(i.costPrice) : undefined
                 }))
               };
             }
@@ -15213,7 +15352,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       if (isRoot && !isBotReq && cachedHomeHtml && (now - cachedHomeHtmlTime < HOME_HTML_CACHE_TTL_MS)) {
         res.status(200).set({
           "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "public, max-age=60, s-maxage=300, stale-while-revalidate=86400"
+          "Cache-Control": "no-cache"
         }).end(cachedHomeHtml);
         return;
       }
@@ -15229,11 +15368,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
         res.status(seoStatus).set({
           "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": seoStatus === 404
-            ? "no-store"
-            : isRoot
-            ? "public, max-age=60, s-maxage=300, stale-while-revalidate=86400"
-            : "public, max-age=30, s-maxage=120, stale-while-revalidate=86400"
+          "Cache-Control": seoStatus === 404 ? "no-store" : "no-cache"
         }).end(seoHtml);
       } catch (e) {
         next(e);

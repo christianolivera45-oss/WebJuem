@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { Suspense } from "react";
 import {
   Grid,
   Shirt,
@@ -11,8 +11,9 @@ import {
   Box
 } from "lucide-react";
 import { Product, SiteSettings } from "../types";
+import { lazyWithRetry } from "./lazyWithRetry";
 
-const ExtraCategoryIcon = lazy(() => import("../components/ExtraCategoryIcons"));
+const ExtraCategoryIcon = lazyWithRetry(() => import("../components/ExtraCategoryIcons"));
 
 export const generateSlug = (text: string): string => {
   if (!text) return "";

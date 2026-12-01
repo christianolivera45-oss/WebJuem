@@ -36,6 +36,12 @@ import {
 } from "lucide-react";
 import { ShopState, Product, AdminTask } from "../types";
 import { DashboardResumenGeneral } from "./DashboardResumenGeneral";
+import {
+  buildProductLookup,
+  calculateInventoryMetrics,
+  calculateOrderFinancials,
+  isMercadoLibreChannel
+} from "../utils/finance";
 
 // Helper for deterministic pseudo-random calculations to keep metrics stable
 function getSeedRandom(seedStr: string) {
@@ -104,39 +110,35 @@ export function DashboardGeneral({
   const activeProducts = store.products.filter(p => p.active !== false);
   const pausedProducts = activeProducts.filter(p => p.paused === true);
   const liveProducts = activeProducts.filter(p => p.paused !== true);
-
-  // Core Stock and Coupon computations
-  const totalPhysicalUnits = useMemo(() => {
-    return activeProducts.reduce((sum, p) => sum + (Number(p.stock) || 0), 0);
-  }, [activeProducts]);
-
-  const totalStockMvd = useMemo(() => {
-    return activeProducts.reduce((sum, p) => sum + (Number(p.stockMontevideo) || 0), 0);
-  }, [activeProducts]);
-
-  const totalStockPinamar = useMemo(() => {
-    return activeProducts.reduce((sum, p) => sum + (Number(p.stockPinamar) || 0), 0);
-  }, [activeProducts]);
-
-  // Valor total del inventario a precio de venta al público (PVP)
-  const totalInventoryRetailValue = useMemo(() => {
-    return activeProducts.reduce((sum, p) => sum + (Number(p.stock) || 0) * (Number(p.price) || 0), 0);
-  }, [activeProducts]);
-
-  // Valor total del inventario a costo de compra (Inversión neta en mercadería)
-  const totalInventoryCostValue = useMemo(() => {
-    return activeProducts.reduce((sum, p) => {
-      const cost = p.precioCompra !== undefined && p.precioCompra !== null && Number(p.precioCompra) > 0 
-        ? Number(p.precioCompra) 
-        : (p.is3D ? Number(p.price) * 0.30 : Number(p.price) * 0.45);
-      return sum + (Number(p.stock) || 0) * cost;
-    }, 0);
-  }, [activeProducts]);
-
-  const totalInventoryProfitMargin = totalInventoryRetailValue - totalInventoryCostValue;
-  const totalInventoryMarginPct = totalInventoryCostValue > 0 ? (totalInventoryProfitMargin / totalInventoryCostValue) * 100 : 0;
-
   const lowStockThresholdSetting = typeof store.settings?.lowStockThreshold === 'number' ? store.settings.lowStockThreshold : 5;
+
+  const productLookup = useMemo(
+    () => buildProductLookup(store.products, store.historicalProductCosts),
+    [store.products, store.historicalProductCosts]
+  );
+
+  const productByIdMap = useMemo(() => {
+    const map = new Map<string, Product>();
+    for (const prod of store.products || []) {
+      map.set(String(prod.id), prod);
+    }
+    return map;
+  }, [store.products]);
+
+  // Unified physical inventory computation (excludes virtual combos from double-counting & never invents missing costs)
+  const inventoryMetrics = useMemo(
+    () => calculateInventoryMetrics(store.products, lowStockThresholdSetting),
+    [store.products, lowStockThresholdSetting]
+  );
+
+  const totalPhysicalUnits = inventoryMetrics.physicalUnits;
+  const totalStockMvd = inventoryMetrics.stockMontevideo;
+  const totalStockPinamar = inventoryMetrics.stockPinamar;
+  const totalInventoryRetailValue = inventoryMetrics.inventoryRetailValue;
+  const totalInventoryCostValue = inventoryMetrics.inventoryCostValue;
+  const totalInventoryProfitMargin = inventoryMetrics.projectedProfit;
+  const totalInventoryMarginPct = inventoryMetrics.projectedMarginPct;
+
   const outOfStockProducts = activeProducts.filter(p => (Number(p.stock) || 0) <= 0);
   const lowStockProducts = activeProducts.filter(p => (Number(p.stock) || 0) > 0 && (Number(p.stock) || 0) <= lowStockThresholdSetting);
   const totalStockAlerts = outOfStockProducts.length + lowStockProducts.length;
@@ -204,10 +206,20 @@ export function DashboardGeneral({
   const salesHistory = useMemo(() => {
     if (usingRealData) {
       const approvedOrders = (store.orders || []).filter(o => o.status === "pago_aprobado");
-      
-      // Last 30 days ending today
       const days = daysList;
 
+      // Also compute comparable previous period for genuine % growth
+      const periodDayLen = Math.max(1, days.length);
+      const prevEnd = new Date(periodDates.start.getTime() - 1);
+      const prevStart = new Date(periodDates.start.getTime() - periodDayLen * 86400000);
+      const prevDays = new Set<string>();
+      const curPrev = new Date(prevStart.getTime());
+      while (curPrev <= prevEnd) {
+        prevDays.add(curPrev.toISOString().split("T")[0]);
+        curPrev.setDate(curPrev.getDate() + 1);
+      }
+
+      let prevPeriodSales = 0;
       const ordersList: {
         id: string;
         date: string;
@@ -219,13 +231,16 @@ export function DashboardGeneral({
 
       approvedOrders.forEach(o => {
         const dateString = o.createdAt ? o.createdAt.split("T")[0] : "";
-        if (!days.includes(dateString)) return;
-        const orderItems: { product: Product; quantity: number; price: number }[] = [];
-        let orderCost = 0;
+        const calc = calculateOrderFinancials(o, productLookup);
 
-        (o.items || []).forEach(item => {
-          // Find or create product reference
-          const p = store.products.find(prod => prod.id === item.productId) || {
+        if (prevDays.has(dateString)) {
+          prevPeriodSales += calc.productSalesNet;
+        }
+        if (!days.includes(dateString)) return;
+
+        const orderItems: { product: Product; quantity: number; price: number }[] = (o.items || []).map(item => {
+          const matchedProd = item.productId ? productByIdMap.get(String(item.productId)) : undefined;
+          const p = matchedProd || {
             id: item.productId || "",
             name: item.productName,
             price: item.unitPrice,
@@ -233,25 +248,19 @@ export function DashboardGeneral({
             stock: 0,
             imageUrl: ""
           } as Product;
-
-          const is3D = p.is3D || (p.name || "").toLowerCase().includes("impres") || (p.name || "").toLowerCase().includes("3d");
-          const costPercentage = is3D ? 0.30 : 0.45;
-          const calculatedCost = item.costPrice || (item.unitPrice * costPercentage);
-          orderCost += calculatedCost * item.quantity;
-
-          orderItems.push({
+          return {
             product: p,
             quantity: item.quantity,
             price: item.unitPrice
-          });
+          };
         });
 
         ordersList.push({
           id: o.id,
           date: dateString,
-          total: o.total - o.discountAmount, // Net sale amount
-          cost: orderCost,
-          profit: (o.total - o.discountAmount) - orderCost,
+          total: calc.productSalesNet,
+          cost: calc.cmv,
+          profit: calc.netOperatingProfit,
           items: orderItems
         });
       });
@@ -260,6 +269,9 @@ export function DashboardGeneral({
       const totalOrders = ordersList.length;
       const avgTicket = totalOrders > 0 ? totalSales / totalOrders : 0;
       const totalProfit = ordersList.reduce((sum, o) => sum + o.profit, 0);
+      const growthPercent = prevPeriodSales > 0
+        ? ((totalSales - prevPeriodSales) / prevPeriodSales) * 100
+        : null;
 
       // Group sales data by day
       const dailyMap: Record<string, { date: string; sales: number; ordersCount: number }> = {};
@@ -278,15 +290,16 @@ export function DashboardGeneral({
       const productSalesMap: Record<string, { product: Product; quantity: number; revenue: number }> = {};
       ordersList.forEach(o => {
         o.items.forEach(item => {
-          if (!productSalesMap[item.product.id]) {
-            productSalesMap[item.product.id] = {
+          const pid = String(item.product.id || item.product.name);
+          if (!productSalesMap[pid]) {
+            productSalesMap[pid] = {
               product: item.product,
               quantity: 0,
               revenue: 0
             };
           }
-          productSalesMap[item.product.id].quantity += item.quantity;
-          productSalesMap[item.product.id].revenue += item.price * item.quantity;
+          productSalesMap[pid].quantity += item.quantity;
+          productSalesMap[pid].revenue += item.price * item.quantity;
         });
       });
 
@@ -300,6 +313,8 @@ export function DashboardGeneral({
         totalOrders,
         avgTicket,
         totalProfit,
+        growthPercent,
+        prevPeriodSales,
         dailySales,
         productsSales
       };
@@ -423,11 +438,13 @@ export function DashboardGeneral({
         totalOrders,
         avgTicket,
         totalProfit,
+        growthPercent: null as number | null,
+        prevPeriodSales: 0,
         dailySales,
         productsSales
       };
     }
-  }, [activeProducts, activeCoupons, store.orders, store.products, usingRealData, daysList, today]);
+  }, [activeProducts, activeCoupons, store.orders, productByIdMap, productLookup, usingRealData, daysList, periodDates.start, today]);
 
   // Track cursor interactive state for the Sales Evolution chart hover
   const defaultSelectedDay = salesHistory.dailySales.length > 0 
@@ -451,53 +468,62 @@ export function DashboardGeneral({
   ];
 
   const distribution = useMemo(() => {
-    const list = categoriesList.map(cat => {
-      const matchingProducts = activeProducts.filter(p => 
-        p.categoria_id === cat.id || 
-        (p.category && p.category.toLowerCase() === (cat.nombre || "").toLowerCase()) ||
-        (p.category && p.category.toLowerCase() === (cat.id || "").toLowerCase())
-      );
-      
-      const count = matchingProducts.length;
-      const totalUnits = matchingProducts.reduce((sum, p) => sum + (Number(p.stock) || 0), 0);
-      const value = matchingProducts.reduce((sum, p) => sum + (Number(p.stock) || 0) * (Number(p.price) || 0), 0);
-      const costValue = matchingProducts.reduce((sum, p) => {
-        const cost = p.precioCompra !== undefined && p.precioCompra !== null && Number(p.precioCompra) > 0 
-          ? Number(p.precioCompra) 
-          : (p.is3D ? Number(p.price) * 0.30 : Number(p.price) * 0.45);
-        return sum + (Number(p.stock) || 0) * cost;
-      }, 0);
+    const resolveRealCost = (p: Product) =>
+      p.precioCompra !== undefined && p.precioCompra !== null && Number(p.precioCompra) > 0
+        ? Number(p.precioCompra)
+        : 0;
 
-      return {
-        ...cat,
-        count,
-        totalUnits,
-        value,
-        costValue
-      };
-    });
+    const accByCatId = new Map<string, { cat: any; count: number; totalUnits: number; value: number; costValue: number }>();
+    const catKeyToId = new Map<string, string>();
+    for (const cat of categoriesList) {
+      accByCatId.set(cat.id, { cat, count: 0, totalUnits: 0, value: 0, costValue: 0 });
+      catKeyToId.set(String(cat.id).toLowerCase(), cat.id);
+      if (cat.nombre) catKeyToId.set(cat.nombre.toLowerCase(), cat.id);
+    }
 
-    const uncatProducts = activeProducts.filter(p => 
-      !categoriesList.some(c => 
-        p.categoria_id === c.id || 
-        (p.category && p.category.toLowerCase() === (c.nombre || "").toLowerCase()) ||
-        (p.category && p.category.toLowerCase() === (c.id || "").toLowerCase())
-      )
-    );
-    if (uncatProducts.length > 0) {
-      const uncatUnits = uncatProducts.reduce((sum, p) => sum + (Number(p.stock) || 0), 0);
-      const uncatValue = uncatProducts.reduce((sum, p) => sum + (Number(p.stock) || 0) * (Number(p.price) || 0), 0);
-      const uncatCost = uncatProducts.reduce((sum, p) => {
-        const cost = p.precioCompra !== undefined && p.precioCompra !== null && Number(p.precioCompra) > 0 
-          ? Number(p.precioCompra) 
-          : (p.is3D ? Number(p.price) * 0.30 : Number(p.price) * 0.45);
-        return sum + (Number(p.stock) || 0) * cost;
-      }, 0);
+    let uncatCount = 0;
+    let uncatUnits = 0;
+    let uncatValue = 0;
+    let uncatCost = 0;
+
+    for (const p of activeProducts) {
+      if (p.isCombo) continue;
+      const units = Number(p.stock) || 0;
+      const price = Number(p.price) || 0;
+      const cost = resolveRealCost(p);
+
+      const matchedId =
+        (p.categoria_id && accByCatId.has(p.categoria_id) ? p.categoria_id : undefined) ||
+        (p.category ? catKeyToId.get(p.category.toLowerCase()) : undefined);
+
+      if (matchedId) {
+        const bucket = accByCatId.get(matchedId)!;
+        bucket.count += 1;
+        bucket.totalUnits += units;
+        bucket.value += units * price;
+        bucket.costValue += units * cost;
+      } else {
+        uncatCount += 1;
+        uncatUnits += units;
+        uncatValue += units * price;
+        uncatCost += units * cost;
+      }
+    }
+
+    const list = Array.from(accByCatId.values()).map(({ cat, count, totalUnits, value, costValue }) => ({
+      ...cat,
+      count,
+      totalUnits,
+      value,
+      costValue
+    }));
+
+    if (uncatCount > 0) {
       list.push({
         id: "otros",
         nombre: "Otros / Sin Categoría",
         icono: "Folder",
-        count: uncatProducts.length,
+        count: uncatCount,
         totalUnits: uncatUnits,
         value: uncatValue,
         costValue: uncatCost
@@ -520,7 +546,7 @@ export function DashboardGeneral({
     "Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"
   ];
 
-  // Computation of month-by-month sales performance
+  // Computation of month-by-month sales performance (strictly aligned with canonical JUEM financial engine)
   const monthlyData = useMemo(() => {
     const approvedOrders = (store.orders || []).filter(o => o.status === "pago_aprobado");
 
@@ -529,6 +555,8 @@ export function DashboardGeneral({
       let ordersCount = 0;
       let totalCost = 0;
       let profit = 0;
+      let totalCommissions = 0;
+      let totalShipping = 0;
 
       if (usingRealData) {
         const monthOrders = approvedOrders.filter(o => {
@@ -539,28 +567,22 @@ export function DashboardGeneral({
 
         ordersCount = monthOrders.length;
         monthOrders.forEach(o => {
-          const netTotal = o.total - (o.discountAmount || 0);
-          sales += netTotal;
-
-          let orderCost = 0;
-          let orderComision = 0;
-          (o.items || []).forEach(item => {
-            const p = store.products.find(prod => prod.id === item.productId);
-            const is3D = p?.is3D || (item.productName || "").toLowerCase().includes("3d") || (item.productName || "").toLowerCase().includes("impres");
-            const costPct = is3D ? 0.30 : 0.45;
-            const calculatedCost = item.costPrice || (item.unitPrice * costPct);
-            orderCost += calculatedCost * (item.quantity || 1);
-            orderComision += (Number(item.comisionML || 0) * (item.quantity || 1));
-          });
-          orderComision += Number(o.paymentFee || 0);
-          totalCost += orderCost;
-          const orderShipping = Number(o.shippingCost || 0);
-          profit += Math.max(0, netTotal - orderShipping - orderCost - orderComision);
+          const calc = calculateOrderFinancials(o, productLookup);
+          sales += calc.productSalesNet;
+          totalCost += calc.cmv;
+          totalCommissions += calc.totalCommissions;
+          totalShipping += calc.shippingCost;
+          profit += calc.netOperatingProfit;
         });
+
+        sales = Number(sales.toFixed(2));
+        totalCost = Number(totalCost.toFixed(2));
+        totalCommissions = Number(totalCommissions.toFixed(2));
+        totalShipping = Number(totalShipping.toFixed(2));
+        profit = Number(profit.toFixed(2));
       } else {
         // Deterministic simulation engine for annual comparative analysis
         const seedRnd = getSeedRandom(`MonthlySeed_${selectedYear}_${idx}`);
-        // Monthly seasonal weight factors
         const seasonalMultipliers = [0.85, 0.90, 1.05, 0.95, 1.10, 1.25, 1.15, 1.20, 1.00, 1.10, 1.35, 1.50];
         const mult = seasonalMultipliers[idx] || 1.0;
         
@@ -598,10 +620,12 @@ export function DashboardGeneral({
         ordersCount,
         avgTicket,
         profit,
-        totalCost
+        totalCost,
+        totalCommissions,
+        totalShipping
       };
     });
-  }, [usingRealData, store.orders, store.products, selectedYear, activeProducts]);
+  }, [usingRealData, store.orders, productLookup, selectedYear, activeProducts]);
 
   // Compute Month-over-Month (MoM) Growth percentage
   const monthlyDataWithGrowth = useMemo(() => {
@@ -795,10 +819,16 @@ export function DashboardGeneral({
                 ${salesHistory.totalSales.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
               </span>
             </div>
-            <p className="text-[10px] text-emerald-400 font-bold mt-1.5 flex items-center gap-1 font-sans">
-              <ArrowUpRight className="h-3.5 w-3.5 inline shrink-0" />
-              <span>+14.2% vs período anterior</span>
-            </p>
+            {salesHistory.growthPercent !== null ? (
+              <p className={`text-[10px] font-bold mt-1.5 flex items-center gap-1 font-sans ${salesHistory.growthPercent >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                {salesHistory.growthPercent >= 0 ? <ArrowUpRight className="h-3.5 w-3.5 inline shrink-0" /> : <ArrowDownRight className="h-3.5 w-3.5 inline shrink-0" />}
+                <span>{salesHistory.growthPercent >= 0 ? "+" : ""}{salesHistory.growthPercent.toFixed(1)}% vs período anterior</span>
+              </p>
+            ) : (
+              <p className="text-[10px] text-zinc-500 font-bold mt-1.5 font-sans">
+                Sin ventas en período previo comparable
+              </p>
+            )}
           </div>
         </div>
  
@@ -1223,7 +1253,7 @@ export function DashboardGeneral({
                 <p className="text-[10px] text-zinc-500 font-bold">Unidades físicas reales, modelos y valor monetario clasificado.</p>
               </div>
               <span className="text-[10px] font-mono font-bold text-zinc-400 bg-zinc-800/60 px-2 py-0.5 rounded-md self-start sm:self-auto">
-                {totalPhysicalUnits} uds. en {activeProducts.length} productos
+                {totalPhysicalUnits} uds. físicos en {inventoryMetrics.physicalProductsCount} artículos{inventoryMetrics.comboCount > 0 ? ` (+${inventoryMetrics.comboCount} combos)` : ""}
               </span>
             </div>
 
@@ -1656,35 +1686,22 @@ export function DashboardGeneral({
               })
               .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
 
-            // Compute financial aggregates for this month
-            const totalBrutoMes = monthRawOrders.reduce((acc, o) => acc + Number(o.total || 0), 0);
-            const totalEnviosMes = monthRawOrders.reduce((acc, o) => acc + Number(o.shippingCost || 0), 0);
-            const totalComisionesMes = monthRawOrders.reduce((acc, o) => {
-              const mlComm = (o.items || []).reduce((sum, it) => sum + (Number(it.comisionML || 0) * (it.quantity || 1)), 0);
-              const mpFee = Number(o.paymentFee || 0);
-              return acc + mlComm + mpFee;
-            }, 0);
-            const totalNetoCobroMes = Math.max(0, totalBrutoMes - totalEnviosMes - totalComisionesMes);
-            const totalCostoProdMes = monthRawOrders.reduce((acc, o) => {
-              return acc + (o.items || []).reduce((sum, it) => {
-                let cost = Number(it.costPrice || 0);
-                if (!cost && it.productId) {
-                  const p = store.products.find(prod => String(prod.id) === String(it.productId));
-                  if (p) cost = Number((p as any).precioCompra || (p as any).precio_compra || 0);
-                }
-                return sum + (cost * (it.quantity || 1));
-              }, 0);
-            }, 0);
-            const totalGananciaRealMes = Math.max(0, totalNetoCobroMes - totalCostoProdMes);
+            // Compute canonical financial aggregates for this month using the unified JUEM engine
+            const totalBrutoMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).grossTotal, 0);
+            const totalProductosMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).productSalesNet, 0);
+            const totalEnviosMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).shippingCost, 0);
+            const totalComisionesMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).totalCommissions, 0);
+            const totalCostoProdMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).cmv, 0);
+            const totalNetoCobroMes = Math.max(0, totalProductosMes - totalComisionesMes);
+            const totalGananciaRealMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).netOperatingProfit, 0);
 
-            // Compute operational bills / expenses for this month
+            // Compute purchase bills / expenses recorded in this month (stock purchases + expenses, NOT equal to CMV)
             const monthBills = (store.bills || []).filter(b => {
               if (!b.date) return false;
               const bDate = new Date(b.date + "T12:00:00");
               return bDate.getFullYear() === selectedYear && bDate.getMonth() === m.monthIndex;
             });
-            const totalGastosFacturasMes = monthBills.reduce((acc, b) => acc + Number(b.total || 0), 0);
-            const balanceFinalCaja = totalNetoCobroMes - totalGastosFacturasMes;
+            const totalGastosFacturasMes = monthBills.reduce((acc, b) => acc + (b.currency === "USD" ? Number(b.total || 0) * 40 : Number(b.total || 0)), 0);
 
             // Filter by search & canal
             const filteredMonthOrders = monthRawOrders.filter(o => {
@@ -1718,7 +1735,7 @@ export function DashboardGeneral({
                         <span className="text-indigo-400 capitalize">{m.monthName} {selectedYear}</span>
                       </h4>
                       <p className="text-xs text-zinc-400 font-medium">
-                        Desglose transparente: Facturación Bruta, Envíos retenidos, Comisiones, Gastos operativos y Dinero Neto Real.
+                        Desglose conciliado: Facturación Productos, Envíos, Comisiones ML/MP, CMV Histórico y Ganancia Operativa Real.
                       </p>
                     </div>
                   </div>
@@ -1730,48 +1747,48 @@ export function DashboardGeneral({
                   </button>
                 </div>
 
-                {/* 5 Financial Reconciliation Cards (Bruto vs Envío vs Comisión vs Gastos vs Neto Líquido) */}
+                {/* 5 Financial Reconciliation Cards */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-                  {/* Total Bruto */}
+                  {/* Venta Productos Neta */}
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-indigo-500/20 space-y-1 relative overflow-hidden shadow-md">
                     <div className="flex items-center justify-between">
-                      <span className="text-[9.5px] font-black uppercase text-indigo-300 tracking-wider">1. Venta Bruta</span>
+                      <span className="text-[9.5px] font-black uppercase text-indigo-300 tracking-wider">1. Ventas Productos</span>
                       <DollarSign className="w-3.5 h-3.5 text-indigo-400" />
                     </div>
                     <p className="text-lg font-black font-mono text-white">
-                      ${totalBrutoMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      ${totalProductosMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </p>
-                    <p className="text-[9.5px] text-zinc-400 font-medium">Total cobrado al cliente</p>
+                    <p className="text-[9.5px] text-zinc-400 font-medium">Bruto c/envío: ${totalBrutoMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p>
                   </div>
 
-                  {/* Envíos Descontados */}
+                  {/* Envíos Cobrados */}
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-amber-500/20 space-y-1 relative overflow-hidden shadow-md">
                     <div className="flex items-center justify-between">
-                      <span className="text-[9.5px] font-black uppercase text-amber-300 tracking-wider">2. Envíos Retenidos</span>
+                      <span className="text-[9.5px] font-black uppercase text-amber-300 tracking-wider">2. Envíos</span>
                       <Truck className="w-3.5 h-3.5 text-amber-400" />
                     </div>
                     <p className="text-lg font-black font-mono text-amber-400">
-                      -${totalEnviosMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      ${totalEnviosMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </p>
-                    <p className="text-[9.5px] text-zinc-400 font-medium">Etiquetas Mercado Envíos</p>
+                    <p className="text-[9.5px] text-zinc-400 font-medium">Fletes / Mercado Envíos</p>
                   </div>
 
-                  {/* Comisiones ML */}
+                  {/* Comisiones ML + MP */}
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-rose-500/20 space-y-1 relative overflow-hidden shadow-md">
                     <div className="flex items-center justify-between">
-                      <span className="text-[9.5px] font-black uppercase text-rose-300 tracking-wider">3. Comisiones ML</span>
+                      <span className="text-[9.5px] font-black uppercase text-rose-300 tracking-wider">3. Comisiones ML/MP</span>
                       <Percent className="w-3.5 h-3.5 text-rose-400" />
                     </div>
                     <p className="text-lg font-black font-mono text-rose-400">
                       -${totalComisionesMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </p>
-                    <p className="text-[9.5px] text-zinc-400 font-medium">Aranceles de venta</p>
+                    <p className="text-[9.5px] text-zinc-400 font-medium">Aranceles ML y pasarela MP</p>
                   </div>
 
-                  {/* Gastos Operativos / Facturas */}
+                  {/* Boletas / Compras del mes (informativo de caja, distinto de CMV) */}
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-purple-500/20 space-y-1 relative overflow-hidden shadow-md">
                     <div className="flex items-center justify-between">
-                      <span className="text-[9.5px] font-black uppercase text-purple-300 tracking-wider">4. Gastos / Facturas</span>
+                      <span className="text-[9.5px] font-black uppercase text-purple-300 tracking-wider">4. Compras / Boletas</span>
                       <Receipt className="w-3.5 h-3.5 text-purple-400" />
                     </div>
                     <p className="text-lg font-black font-mono text-purple-400">
@@ -1781,21 +1798,21 @@ export function DashboardGeneral({
                       }
                     </p>
                     <p className="text-[9.5px] text-zinc-400 font-medium">
-                      {monthBills.length > 0 ? `${monthBills.length} facturas registradas` : "Sin boletas cargadas este mes"}
+                      {monthBills.length > 0 ? `${monthBills.length} boletas (CMV: $${totalCostoProdMes.toLocaleString("es-AR", { maximumFractionDigits: 0 })})` : "Sin boletas cargadas este mes"}
                     </p>
                   </div>
 
-                  {/* Dinero Neto Real Líquido */}
+                  {/* Dinero Neto de Ventas (Post Comisiones) */}
                   <div className="bg-gradient-to-br from-emerald-950/50 to-zinc-950/80 p-3.5 rounded-xl border border-emerald-500/30 space-y-1 relative overflow-hidden shadow-lg shadow-emerald-950/30">
                     <div className="flex items-center justify-between">
-                      <span className="text-[9.5px] font-black uppercase text-emerald-300 tracking-wider">5. Neto a Cobrar</span>
+                      <span className="text-[9.5px] font-black uppercase text-emerald-300 tracking-wider">5. Neto Post Comisiones</span>
                       <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                     </div>
                     <p className="text-lg font-black font-mono text-emerald-400">
                       ${totalNetoCobroMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </p>
                     <p className="text-[9.5px] text-emerald-300/80 font-bold">
-                      Líquido de ventas en mano
+                      Ingreso productos tras ML/MP
                     </p>
                   </div>
                 </div>
@@ -1890,12 +1907,13 @@ export function DashboardGeneral({
                         filteredMonthOrders.map((ord) => {
                           const oDate = new Date(ord.createdAt);
                           const dateFormatted = `${oDate.getDate().toString().padStart(2, '0')}/${(oDate.getMonth() + 1).toString().padStart(2, '0')} ${oDate.getHours().toString().padStart(2, '0')}:${oDate.getMinutes().toString().padStart(2, '0')}`;
-                          const oBruto = Number(ord.total || 0);
-                          const oEnvio = Number(ord.shippingCost || 0);
-                          const oComision = (ord.items || []).reduce((sum, it) => sum + (Number(it.comisionML || 0) * (it.quantity || 1)), 0) + Number(ord.paymentFee || 0);
+                          const oCalc = calculateOrderFinancials(ord, productLookup);
+                          const oBruto = oCalc.productSalesNet;
+                          const oEnvio = oCalc.shippingCost;
+                          const oComision = oCalc.totalCommissions;
                           const oNeto = (ord.paymentNetReceived !== undefined && ord.paymentNetReceived !== null)
                             ? Number(ord.paymentNetReceived)
-                            : Math.max(0, oBruto - oEnvio - oComision);
+                            : oCalc.netAfterCommissions;
                           const isExpanded = expandedOrderId === ord.id;
                           
                           // Liberation status calculation
@@ -2041,16 +2059,16 @@ export function DashboardGeneral({
                   </div>
 
                   <div className="bg-zinc-950/40 p-3 rounded-xl border border-zinc-850 space-y-0.5">
-                    <span className="text-[9.5px] font-black uppercase text-zinc-500 tracking-wider">Costo Operativo Estimado</span>
-                    <p className="text-base font-black font-mono text-zinc-300">${m.totalCost.toLocaleString("es-AR")} UYU</p>
-                    <span className="text-[9.5px] text-zinc-400">Costo mercadería e insumos</span>
+                    <span className="text-[9.5px] font-black uppercase text-zinc-500 tracking-wider">CMV Histórico Real</span>
+                    <p className="text-base font-black font-mono text-zinc-300">${totalCostoProdMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} UYU</p>
+                    <span className="text-[9.5px] text-zinc-400">Costo mercadería vendida</span>
                   </div>
 
                   <div className="bg-zinc-950/40 p-3 rounded-xl border border-zinc-850 space-y-0.5">
                     <span className="text-[9.5px] font-black uppercase text-zinc-500 tracking-wider">Ganancia Neta Real</span>
-                    <p className="text-base font-black font-mono text-[#E6BF76]">${totalGananciaRealMes.toLocaleString("es-AR")} UYU</p>
+                    <p className="text-base font-black font-mono text-[#E6BF76]">${totalGananciaRealMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} UYU</p>
                     <span className="text-[9.5px] text-emerald-400 font-bold">
-                      Margen: {totalBrutoMes > 0 ? Math.round((totalGananciaRealMes / totalBrutoMes) * 100) : 0}% neto
+                      Margen: {totalProductosMes > 0 ? Math.round((totalGananciaRealMes / totalProductosMes) * 100) : 0}% sobre venta neta
                     </span>
                   </div>
 
