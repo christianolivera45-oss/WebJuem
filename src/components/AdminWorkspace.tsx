@@ -354,20 +354,33 @@ export default function AdminWorkspace({
     scrollAdminToTop();
   }, [activeTab, adminSection, newProductStep, editingProductStep, isNewProductMode, editingProduct?.id, scrollAdminToTop]);
 
+  const isAdminScopeRef = useRef(Boolean((store as any)?.isAdminScope));
+  isAdminScopeRef.current = Boolean((store as any)?.isAdminScope);
+
+  const hasHydratedAdminSettingsRef = useRef(Boolean((store as any)?.isAdminScope && store.settings));
+  useEffect(() => {
+    if ((store as any)?.isAdminScope && store.settings && !hasHydratedAdminSettingsRef.current) {
+      hasHydratedAdminSettingsRef.current = true;
+      setEditingSettings({ ...DEFAULT_SETTINGS, ...store.settings });
+    }
+  }, [store]);
+
   const verifyAdminToken = async (token: string) => {
     try {
       const res = await fetch("/api/admin/verify", {
         headers: {
           Authorization: `Bearer ${token}`
-        }
+        },
+        cache: "no-store"
       });
       if (res.ok) {
         const data = await res.json();
         if (data.valid && data.user?.role === "admin") {
           setAuthToken(token);
-          if (!(store as any)?.isAdminScope) {
+          if (!isAdminScopeRef.current) {
             const fresh = await fetchStoreData(true, token);
             if (fresh?.settings) {
+              hasHydratedAdminSettingsRef.current = true;
               setEditingSettings({ ...DEFAULT_SETTINGS, ...fresh.settings });
             }
           }

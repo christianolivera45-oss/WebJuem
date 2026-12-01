@@ -2748,7 +2748,8 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
     }
 
     // 7. Orders & items
-    let orders: any[] = [];
+    const hasCompleteOrdersRead = Boolean(ordersRes && itemsRes);
+    let orders: any[] = currentStoreState.orders || [];
     if (ordersRes && itemsRes) {
       const orderItemsMap: Record<string, any[]> = {};
       for (const item of itemsRes.rows) {
@@ -2894,9 +2895,12 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
       console.error("Error setting lastSavedStoreState inside getDbState:", e);
     }
 
-    cachedDbState = finalDbState;
-    cachedDbStateTime = Date.now();
-    syncCachesFromFullState(finalDbState);
+    const hasCompleteAdminRead = Boolean(hasCompleteOrdersRead && billsRes && shippingsRes && originsRes && adjRes);
+    if (hasCompleteAdminRead) {
+      cachedDbState = finalDbState;
+      cachedDbStateTime = Date.now();
+      syncCachesFromFullState(finalDbState);
+    }
 
     return finalDbState;
   } catch (err: any) {
@@ -4849,6 +4853,10 @@ async function startServer() {
 
   // Verify Admin session & role
   app.get("/api/admin/verify", (req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.vary("Authorization");
     const authHeader = req.headers.authorization;
     if (isValidToken(authHeader)) {
       const creds = currentStoreState.adminCredentials;
@@ -5713,8 +5721,22 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
   // GET store state (returns lean public storefront payload unless authenticated as admin)
   app.get("/api/store", async (req, res) => {
+    const hasAuthHeader = Boolean(req.headers.authorization);
+    const requestedAdminScope = req.query.scope === "admin";
     const isAdminRequest = isValidToken(req.headers.authorization) && req.query.scope !== "public";
-    if (!isAdminRequest) {
+    res.vary("Authorization");
+
+    if (requestedAdminScope && !isAdminRequest) {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
+      return res.status(401).json({
+        success: false,
+        message: "Sesión administrativa inválida o expirada."
+      });
+    }
+
+    if (!isAdminRequest && !hasAuthHeader && !requestedAdminScope) {
       res.setHeader("Cache-Control", "public, max-age=120, s-maxage=300, stale-while-revalidate=600");
     } else {
       res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
@@ -5726,9 +5748,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     if (process.env.DATABASE_URL) {
       if (dbUnavailable) {
         const now = Date.now();
-        if (now - lastDbReconnectAttempt > 5 * 60 * 1000) {
+        if (now - lastDbReconnectAttempt > 20 * 1000) {
           lastDbReconnectAttempt = now;
-          console.log("🔄 Reintentando conectar con PostgreSQL (enfriamiento de 5 min)...");
+          console.log("🔄 Reintentando conectar con PostgreSQL (enfriamiento de 20s)...");
           getDbPool(true); // Forzar la reactivación del pool limpiando la bandera 'dbUnavailable'
         }
       }
@@ -15362,13 +15384,14 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         let template = fs.readFileSync(path.resolve("index.html"), "utf-8");
         template = await vite.transformIndexHtml(url, template);
         const { html: seoHtml, status: seoStatus } = await injectSEO(template, req);
+        const isAdminHtmlRoute = req.path === "/admin" || req.path.startsWith("/admin/");
         if (isRoot && !isBotReq && seoStatus === 200) {
           cachedHomeHtml = seoHtml;
           cachedHomeHtmlTime = Date.now();
         }
         res.status(seoStatus).set({
           "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": seoStatus === 404 ? "no-store" : "no-cache"
+          "Cache-Control": seoStatus === 404 || isAdminHtmlRoute ? "no-store, no-cache, must-revalidate" : "no-cache"
         }).end(seoHtml);
       } catch (e) {
         next(e);
@@ -15450,14 +15473,15 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         if (fs.existsSync(indexHtmlPath)) {
           const rawHtml = fs.readFileSync(indexHtmlPath, "utf-8");
           const { html: seoHtml, status: seoStatus } = await injectSEO(rawHtml, req);
+          const isAdminHtmlRoute = req.path === "/admin" || req.path.startsWith("/admin/");
           if (isRoot && !isBotReq && seoStatus === 200) {
             cachedHomeHtml = seoHtml;
             cachedHomeHtmlTime = Date.now();
           }
           const headers: Record<string, string> = {
             "Content-Type": "text/html; charset=utf-8",
-            "Cache-Control": seoStatus === 404
-              ? "no-store"
+            "Cache-Control": seoStatus === 404 || isAdminHtmlRoute
+              ? "no-store, no-cache, must-revalidate"
               : isRoot
               ? "public, max-age=60, s-maxage=300, stale-while-revalidate=86400"
               : "public, max-age=30, s-maxage=120, stale-while-revalidate=86400"

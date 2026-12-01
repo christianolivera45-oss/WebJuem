@@ -154,6 +154,9 @@ export default function App() {
   const [syncStatus, setSyncStatus] = useState<"synced" | "syncing" | "error">("synced");
   const hasFullStoreRef = useRef(false);
   const inflightStoreFetchRef = useRef<{ key: string; promise: Promise<ShopState | null> } | null>(null);
+  const storeFetchSeqRef = useRef(0);
+  const isAdminScopeRef = useRef(Boolean((store as any)?.isAdminScope));
+  isAdminScopeRef.current = Boolean((store as any)?.isAdminScope);
 
   const initialParsedRoute = (() => {
     if (typeof window === "undefined") {
@@ -1105,25 +1108,54 @@ export default function App() {
         activeToken = localStorage.getItem("apex_admin_token");
       } catch {}
     }
+    const isIntentionalLogout = explicitToken === "";
+    const isAdminFetch = Boolean(activeToken);
     const fetchKey = activeToken ? `admin:${activeToken}` : "public";
 
     if (inflightStoreFetchRef.current && inflightStoreFetchRef.current.key === fetchKey) {
       return inflightStoreFetchRef.current.promise;
     }
 
+    const requestSeq = ++storeFetchSeqRef.current;
+
     const requestPromise = (async (): Promise<ShopState | null> => {
       try {
         if (!isSilent) setLoading(true);
+        if (isAdminFetch) setSyncStatus("syncing");
+        const fetchUrl = activeToken ? "/api/store?scope=admin" : "/api/store";
         const res = await fetch(
-          "/api/store",
-          activeToken ? { headers: { Authorization: `Bearer ${activeToken}` } } : undefined
+          fetchUrl,
+          activeToken
+            ? { headers: { Authorization: `Bearer ${activeToken}` }, cache: "no-store" }
+            : undefined
         );
+        if (isAdminFetch && (res.status === 401 || res.status === 403)) {
+          handleLogout();
+          return null;
+        }
         if (!res.ok) throw new Error("No se pudo obtener la configuración de la tienda");
         const contentType = res.headers.get("content-type");
         if (!contentType || !contentType.includes("application/json")) {
           throw new Error("Respuesta del servidor no es JSON válida");
         }
         const data = (await res.json()) as ShopState;
+
+        // Guard against out-of-order public fetch overwriting an active admin session/store
+        let currentStoredToken: string | null = null;
+        try {
+          currentStoredToken = localStorage.getItem("apex_admin_token");
+        } catch {}
+        if (!isIntentionalLogout && !isAdminFetch && (isAdminScopeRef.current || currentStoredToken)) {
+          return null;
+        }
+        if (isAdminFetch && !(data as any)?.isAdminScope) {
+          setSyncStatus("error");
+          return null;
+        }
+        if (requestSeq < storeFetchSeqRef.current && !isAdminFetch) {
+          return null;
+        }
+
         if (data && data.products) {
           data.products = recalculateComboStocks(data.products);
         }
@@ -1192,6 +1224,7 @@ export default function App() {
         } catch {}
         hasFullStoreRef.current = true;
         setStore(data);
+        setSyncStatus("synced");
 
         if (!isSilent) {
           parseRoute(data.dbCategories, data.products);
@@ -1214,7 +1247,7 @@ export default function App() {
         }
         return data;
       } catch (err: any) {
-        if (!isSilent) {
+        if (!isSilent || isAdminFetch) {
           console.error("Error al sincronizar datos de la tienda:", err);
           setSyncStatus("error");
         } else {
