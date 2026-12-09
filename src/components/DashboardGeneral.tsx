@@ -1691,8 +1691,9 @@ export function DashboardGeneral({
             const totalProductosMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).productSalesNet, 0);
             const totalEnviosMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).shippingCost, 0);
             const totalComisionesMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).totalCommissions, 0);
+            const totalMlShippingMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).mlShippingFee, 0);
             const totalCostoProdMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).cmv, 0);
-            const totalNetoCobroMes = Math.max(0, totalProductosMes - totalComisionesMes);
+            const totalNetoCobroMes = Math.max(0, monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).netAfterCommissions, 0));
             const totalGananciaRealMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).netOperatingProfit, 0);
 
             // Compute purchase bills / expenses recorded in this month (stock purchases + expenses, NOT equal to CMV)
@@ -1773,16 +1774,20 @@ export function DashboardGeneral({
                     <p className="text-[9.5px] text-zinc-400 font-medium">Fletes / Mercado Envíos</p>
                   </div>
 
-                  {/* Comisiones ML + MP */}
+                  {/* Comisiones ML + MP + Mercado Envíos */}
                   <div className="bg-zinc-950/70 p-3.5 rounded-xl border border-rose-500/20 space-y-1 relative overflow-hidden shadow-md">
                     <div className="flex items-center justify-between">
                       <span className="text-[9.5px] font-black uppercase text-rose-300 tracking-wider">3. Comisiones ML/MP</span>
                       <Percent className="w-3.5 h-3.5 text-rose-400" />
                     </div>
                     <p className="text-lg font-black font-mono text-rose-400">
-                      -${totalComisionesMes.toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      -${(totalComisionesMes + totalMlShippingMes).toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                     </p>
-                    <p className="text-[9.5px] text-zinc-400 font-medium">Aranceles ML y pasarela MP</p>
+                    <p className="text-[9.5px] text-zinc-400 font-medium">
+                      {totalMlShippingMes > 0
+                        ? `Com.: -$${totalComisionesMes.toLocaleString("es-AR", { maximumFractionDigits: 0 })} • M. Envíos: -$${totalMlShippingMes.toLocaleString("es-AR", { maximumFractionDigits: 0 })}`
+                        : "Aranceles ML y pasarela MP"}
+                    </p>
                   </div>
 
                   {/* Boletas / Compras del mes (informativo de caja, distinto de CMV) */}
@@ -1909,7 +1914,7 @@ export function DashboardGeneral({
                           const dateFormatted = `${oDate.getDate().toString().padStart(2, '0')}/${(oDate.getMonth() + 1).toString().padStart(2, '0')} ${oDate.getHours().toString().padStart(2, '0')}:${oDate.getMinutes().toString().padStart(2, '0')}`;
                           const oCalc = calculateOrderFinancials(ord, productLookup);
                           const oBruto = oCalc.productSalesNet;
-                          const oEnvio = oCalc.shippingCost;
+                          const oEnvio = oCalc.mlShippingFee;
                           const oComision = oCalc.totalCommissions;
                           const oNeto = (ord.paymentNetReceived !== undefined && ord.paymentNetReceived !== null)
                             ? Number(ord.paymentNetReceived)

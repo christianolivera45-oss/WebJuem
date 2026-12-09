@@ -53,6 +53,7 @@ export interface OrderFinancialBreakdown {
   unitsCount: number;
   isML: boolean;
   comisionML: number;
+  mlShippingFee: number;
   paymentFee: number;
   totalCommissions: number;
   netAfterCommissions: number;
@@ -253,7 +254,7 @@ export function resolveOrderItemUnitCost(
 export function calculateOrderFinancials(
   order: Pick<
     Order,
-    "subtotal" | "discountAmount" | "surchargeAmount" | "shippingCost" | "total" | "canal" | "paymentFee" | "depositoOrigen" | "items"
+    "subtotal" | "discountAmount" | "surchargeAmount" | "shippingCost" | "mlShippingFee" | "total" | "canal" | "paymentFee" | "depositoOrigen" | "items"
   >,
   lookup: ProductLookupMap
 ): OrderFinancialBreakdown {
@@ -265,6 +266,7 @@ export function calculateOrderFinancials(
   const grossTotal = Number(order.total ?? (productSalesNet + shippingCost));
 
   const isML = isMercadoLibreChannel(order.canal);
+  const mlShippingFee = isML ? Math.max(0, Number(Number(order.mlShippingFee || 0).toFixed(2))) : 0;
 
   let cmv = 0;
   let comisionML = 0;
@@ -296,11 +298,11 @@ export function calculateOrderFinancials(
   const paymentFee = Number(Number(order.paymentFee || 0).toFixed(2));
   const totalCommissions = Number((comisionML + paymentFee).toFixed(2));
 
-  const netAfterCommissions = Number((productSalesNet - totalCommissions).toFixed(2));
-  const mlNetTotal = isML ? Number((productSalesNet - comisionML + shippingCost).toFixed(2)) : null;
+  const netAfterCommissions = Number((productSalesNet - totalCommissions - mlShippingFee).toFixed(2));
+  const mlNetTotal = isML ? Number((productSalesNet - comisionML - mlShippingFee + shippingCost).toFixed(2)) : null;
 
   const grossProfit = Number((productSalesNet - cmv).toFixed(2));
-  const netOperatingProfit = Number((productSalesNet - cmv - totalCommissions).toFixed(2));
+  const netOperatingProfit = Number((productSalesNet - cmv - totalCommissions - mlShippingFee).toFixed(2));
 
   const isMontevideo = (order.depositoOrigen || "Pinamar") === "Montevideo";
   const franquiciaTotal = isMontevideo
@@ -308,7 +310,7 @@ export function calculateOrderFinancials(
     : 0;
   const juemTotal = isMontevideo
     ? Number((cmv + (0.6 * netOperatingProfit)).toFixed(2))
-    : Number((productSalesNet - totalCommissions + shippingCost).toFixed(2));
+    : Number((netAfterCommissions + shippingCost).toFixed(2));
 
   return {
     productSalesGross,
@@ -322,6 +324,7 @@ export function calculateOrderFinancials(
     unitsCount,
     isML,
     comisionML,
+    mlShippingFee,
     paymentFee,
     totalCommissions,
     netAfterCommissions,

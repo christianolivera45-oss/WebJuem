@@ -501,6 +501,7 @@ ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS payment_method VARCHAR(50);
 ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS deposito_origen VARCHAR(50);
 ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS canal VARCHAR(50);
 ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS bypass_stock_deduction BOOLEAN DEFAULT false;
+ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS ml_shipping_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
 
 -- Creación segura de nuevos Índices de Rendimiento complementarios
 CREATE INDEX IF NOT EXISTS idx_products_codigo ON public.products (codigo) WHERE active = true;

@@ -107,6 +107,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
     let incomeUYU = 0;
     let cmvUYU = 0;
     let commissionsUYU = 0;
+    let mlShippingUYU = 0;
     let operatingProfitUYU = 0;
     let shippingUYU = 0;
 
@@ -118,6 +119,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       incomeUYU += calc.productSalesNet;
       cmvUYU += calc.cmv;
       commissionsUYU += calc.totalCommissions;
+      mlShippingUYU += calc.mlShippingFee;
       operatingProfitUYU += calc.netOperatingProfit;
       shippingUYU += calc.shippingCost;
     });
@@ -131,13 +133,14 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       }
     });
 
-    const netCashVsBillsUYU = incomeUYU - commissionsUYU - expenseUYU;
+    const netCashVsBillsUYU = incomeUYU - commissionsUYU - mlShippingUYU - expenseUYU;
     const profitMargin = incomeUYU > 0 ? (operatingProfitUYU / incomeUYU) * 100 : 0;
 
     return {
       incomeUYU,
       cmvUYU,
       commissionsUYU,
+      mlShippingUYU,
       operatingProfitUYU,
       shippingUYU,
       expenseUYU,
@@ -368,7 +371,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
             </div>
             <div className="text-[10px] text-zinc-400 flex items-center gap-1">
               <span className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"></span>
-              CMV: ${financials.cmvUYU.toLocaleString("es-UY", { maximumFractionDigits: 0 })} • Com. ML/MP: ${financials.commissionsUYU.toLocaleString("es-UY", { maximumFractionDigits: 0 })}
+              CMV: ${financials.cmvUYU.toLocaleString("es-UY", { maximumFractionDigits: 0 })} • Com./M.Env: ${(financials.commissionsUYU + financials.mlShippingUYU).toLocaleString("es-UY", { maximumFractionDigits: 0 })}
             </div>
           </div>
           <div className="h-10 w-10 rounded-xl bg-emerald-500/10 flex items-center justify-center text-emerald-400">
@@ -413,7 +416,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
               <span className={`inline-block h-1.5 w-1.5 rounded-full ${
                 financials.netProfitUYU >= 0 ? "bg-indigo-400" : "bg-rose-400"
               }`}></span>
-              Ventas Netas - CMV - Comisiones ML/MP
+              Ventas Netas - CMV - Comisiones/M. Envíos
             </div>
           </div>
           <div className={`h-10 w-10 rounded-xl flex items-center justify-center ${

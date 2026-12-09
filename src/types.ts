@@ -278,6 +278,7 @@ export interface Order {
   subtotal: number;
   discountAmount: number;
   shippingCost: number;
+  mlShippingFee?: number;
   total: number;
   couponCode?: string;
   surchargeAmount?: number;

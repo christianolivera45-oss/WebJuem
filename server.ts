@@ -2533,7 +2533,7 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         .catch((imgErr) => { console.warn("Product images table read failed (possibly not created yet):", imgErr); return { rows: [] as any[] }; }),
       pool.query("SELECT id, product_id, sku, size_value, color_name, color_code, additional_price, stock, image_url, imagenes, price, stock_pinamar, stock_montevideo FROM public.product_variants WHERE active = true;")
         .catch((varErr) => { console.warn("Product variants table read failed (possibly not created yet):", varErr); return { rows: [] as any[] }; }),
-      pool.query("SELECT id, customer_email, customer_name, customer_phone, subtotal, discount_amount, shipping_cost, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, updated_at, surcharge_amount, payment_id, payment_fee, payment_net_received, payment_details FROM public.orders ORDER BY created_at DESC;")
+      pool.query("SELECT id, customer_email, customer_name, customer_phone, subtotal, discount_amount, shipping_cost, ml_shipping_fee, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, updated_at, surcharge_amount, payment_id, payment_fee, payment_net_received, payment_details FROM public.orders ORDER BY created_at DESC;")
         .catch((ordErr) => { console.warn("Orders table read failed:", ordErr); return null; }),
       pool.query("SELECT id, order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml, cost_price FROM public.order_items;")
         .catch((itemErr) => { console.warn("Order items table read failed:", itemErr); return null; }),
@@ -2779,6 +2779,7 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         subtotal: Number(row.subtotal),
         discountAmount: Number(row.discount_amount || 0),
         shippingCost: Number(row.shipping_cost || 0),
+        mlShippingFee: row.ml_shipping_fee !== null && row.ml_shipping_fee !== undefined ? Number(row.ml_shipping_fee) : 0,
         total: Number(row.total),
         couponCode: row.applied_coupon_code || undefined,
         status: row.current_status,
@@ -3824,6 +3825,7 @@ async function initPostgresStore(): Promise<ShopState | null> {
       ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS canal VARCHAR(50);
       ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS bypass_stock_deduction BOOLEAN DEFAULT false;
       ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS surcharge_amount NUMERIC(10, 2) DEFAULT 0.00;
+      ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS ml_shipping_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
     `);
 
     await pool.query(`
@@ -11645,7 +11647,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
       }
 
-      const { customerName, customerEmail, customerPhone, shippingCost, couponCode, notes, items, paymentMethod, depositoOrigen, canal, bypassStockDeduction, createdAt } = req.body;
+      const { customerName, customerEmail, customerPhone, shippingCost, mlShippingFee, couponCode, notes, items, paymentMethod, depositoOrigen, canal, bypassStockDeduction, createdAt } = req.body;
       
       if (!customerName || !items || items.length === 0) {
         return res.status(400).json({ success: false, message: "Nombre y Artículos del carrito son obligatorios." });
@@ -11823,6 +11825,10 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       }
 
       const verifiedShippingCost = Number(shippingCost || 0);
+      const rawMlShippingFee = Number(mlShippingFee);
+      const verifiedMlShippingFee = (isAdmin && isMLChannel && Number.isFinite(rawMlShippingFee) && rawMlShippingFee > 0)
+        ? Number(rawMlShippingFee.toFixed(2))
+        : 0;
 
       // Secure server-side calculation of the Mercado Pago surcharge fee
       let serverSurchargeAmount = 0;
@@ -11873,8 +11879,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
           // Insert secure calculated values into postgres
           const orderRes = await client.query(`
-            INSERT INTO public.orders (customer_name, customer_email, customer_phone, subtotal, discount_amount, shipping_cost, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, surcharge_amount)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, COALESCE($15, NOW()), $16)
+            INSERT INTO public.orders (customer_name, customer_email, customer_phone, subtotal, discount_amount, shipping_cost, ml_shipping_fee, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, surcharge_amount)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, NOW()), $17)
             RETURNING id, created_at;
           `, [
             sanitizedName, 
@@ -11883,6 +11889,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             serverSubtotal, 
             serverDiscountAmount, 
             verifiedShippingCost, 
+            verifiedMlShippingFee,
             serverTotal, 
             validCouponCodeToSave, 
             status, 
@@ -11981,6 +11988,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           subtotal: serverSubtotal,
           discountAmount: serverDiscountAmount,
           shippingCost: verifiedShippingCost,
+          mlShippingFee: verifiedMlShippingFee,
           surchargeAmount: serverSurchargeAmount,
           total: serverTotal,
           couponCode,
@@ -12065,6 +12073,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       customerEmail, 
       customerPhone, 
       shippingCost, 
+      mlShippingFee,
       couponCode, 
       notes, 
       items, 
@@ -12201,6 +12210,10 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     }
 
     const verifiedShippingCost = Number(shippingCost || 0);
+    const rawMlShippingFee = Number(mlShippingFee);
+    const verifiedMlShippingFee = (isMLChannel && Number.isFinite(rawMlShippingFee) && rawMlShippingFee > 0)
+      ? Number(rawMlShippingFee.toFixed(2))
+      : 0;
     const preservedSurchargeAmount = Number(existingOrder?.surchargeAmount || 0);
     const serverTotal = Number(Math.max(0, serverSubtotal - serverDiscountAmount + verifiedShippingCost + preservedSurchargeAmount).toFixed(2));
 
@@ -12230,8 +12243,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           // Update main order table
           await client.query(`
             UPDATE public.orders 
-            SET customer_name = $1, customer_email = $2, customer_phone = $3, subtotal = $4, discount_amount = $5, shipping_cost = $6, total = $7, applied_coupon_code = $8, current_status = $9, notes = $10, payment_method = $11, deposito_origen = $12, canal = $13, bypass_stock_deduction = $14, created_at = COALESCE($15, created_at), updated_at = NOW()
-            WHERE id = $16;
+            SET customer_name = $1, customer_email = $2, customer_phone = $3, subtotal = $4, discount_amount = $5, shipping_cost = $6, ml_shipping_fee = $7, total = $8, applied_coupon_code = $9, current_status = $10, notes = $11, payment_method = $12, deposito_origen = $13, canal = $14, bypass_stock_deduction = $15, created_at = COALESCE($16, created_at), updated_at = NOW()
+            WHERE id = $17;
           `, [
             sanitizedName,
             sanitizedEmail,
@@ -12239,6 +12252,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             serverSubtotal,
             serverDiscountAmount,
             verifiedShippingCost,
+            verifiedMlShippingFee,
             serverTotal,
             validCouponCodeToSave,
             finalStatus,
@@ -12317,6 +12331,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                 subtotal: serverSubtotal,
                 discountAmount: serverDiscountAmount,
                 shippingCost: verifiedShippingCost,
+                mlShippingFee: verifiedMlShippingFee,
                 total: serverTotal,
                 couponCode: validCouponCodeToSave || couponCode,
                 status: finalStatus,
