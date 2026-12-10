@@ -2277,7 +2277,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
               )}
 
               {/* 1. PRODUCT AUTOCOMPLETE SEARCH */}
-              <div className="space-y-2">
+              <div className="space-y-2 relative z-40">
                 <label className="text-[10.5px] font-black uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
                   <Search className="h-3.5 w-3.5 text-indigo-400" />
                   <span>1. Buscar Artículo a Agregar</span>

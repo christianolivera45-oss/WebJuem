@@ -106,8 +106,11 @@ export default function ComboComponentsBuilder({
   const [isDropdownOpen, setIsDropdownOpen] = useState<boolean>(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
-  const selectedProduct = availableProducts.find((p) => p.id === selectedProductId);
+  const selectedProduct = availableProducts.find((p) => String(p.id) === String(selectedProductId));
   const selectedProductVariants = selectedProduct?.variants || [];
+  const selectedVariant = selectedProductVariants.find(
+    (v) => String(v.id) === String(selectedVariantId)
+  );
 
   // Comma separated inputs strings states
   const [rawColorsInput, setRawColorsInput] = useState<string>(colors.join(", "));
@@ -275,16 +278,29 @@ export default function ComboComponentsBuilder({
   const handleAddComponent = () => {
     if (!selectedProductId) return;
 
+    if (selectedProductVariants.length > 0 && !selectedVariantId) {
+      if (showToast) {
+        showToast("Por favor selecciona una variante del componente antes de añadirlo.", "error");
+      } else {
+        alert("Por favor selecciona una variante del componente antes de añadirlo.");
+      }
+      return;
+    }
+
     // Check if it already exists
     const exists = components.some(
       (c) =>
-        c.productId === selectedProductId &&
-        (selectedVariantId ? c.variantId === selectedVariantId : !c.variantId) &&
+        String(c.productId) === String(selectedProductId) &&
+        (selectedVariantId ? String(c.variantId) === String(selectedVariantId) : !c.variantId) &&
         (selectedComboColor ? c.comboColor === selectedComboColor : !c.comboColor)
     );
 
     if (exists) {
-      alert("Este producto/variante con esta asociación de color ya está en la lista.");
+      if (showToast) {
+        showToast("Este producto/variante con esta asociación de color ya está en la lista.", "error");
+      } else {
+        alert("Este producto/variante con esta asociación de color ya está en la lista.");
+      }
       return;
     }
 
@@ -311,28 +327,89 @@ export default function ComboComponentsBuilder({
     onChange(updated);
   };
 
-  // Filter products for the pro searcher
-  const filteredSearchProducts = availableProducts.filter((p) => {
-    const query = searchQuery.toLowerCase().trim();
-    if (!query) return true;
-    
-    // Check main product info
-    const matchMain = (
-      p.name.toLowerCase().includes(query) ||
-      (p.codigo || "").toLowerCase().includes(query) ||
-      p.category.toLowerCase().includes(query)
-    );
-    if (matchMain) return true;
+  const DEFAULT_THUMBNAIL =
+    "https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&w=80&q=80";
 
-    // Check variant SKUs
-    const matchVariants = (p.variants || []).some((v) => 
-      (v.sku || "").toLowerCase().includes(query) ||
-      (v.color || "").toLowerCase().includes(query) ||
-      (v.size || "").toLowerCase().includes(query)
-    );
+  const getVariantImage = (prod?: Product | null, variant?: ProductVariant | null) => {
+    const varImg = variant?.imageUrl || (variant?.imagenes && variant.imagenes[0]);
+    return varImg || prod?.imageUrl || DEFAULT_THUMBNAIL;
+  };
 
-    return matchVariants;
-  });
+  const getVariantSku = (prod?: Product | null, variant?: ProductVariant | null) => {
+    return variant?.sku || prod?.codigo || "";
+  };
+
+  const getVariantStockTotal = (prod: Product, variant?: ProductVariant | null) => {
+    if (variant) {
+      const branchSum = (variant.stockPinamar || 0) + (variant.stockMontevideo || 0);
+      return branchSum > 0 || variant.stockPinamar !== undefined || variant.stockMontevideo !== undefined
+        ? branchSum
+        : (variant.stock || 0);
+    }
+    const prodBranchSum = (prod.stockPinamar || 0) + (prod.stockMontevideo || 0);
+    return prodBranchSum > 0 || prod.stockPinamar !== undefined || prod.stockMontevideo !== undefined
+      ? prodBranchSum
+      : (prod.stock || 0);
+  };
+
+  // Filter products & variants for the pro searcher (accent-insensitive & multi-word)
+  const normalizeSearch = (str: string) =>
+    (str || "")
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .trim();
+
+  const searchEntries: { product: Product; variant?: ProductVariant; score: number }[] = (() => {
+    const rawQuery = normalizeSearch(searchQuery);
+    const terms = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+    const results: { product: Product; variant?: ProductVariant; score: number }[] = [];
+
+    for (const p of availableProducts) {
+      const normName = normalizeSearch(p.name || "");
+      const normCode = normalizeSearch(p.codigo || "");
+      const normCat = normalizeSearch(p.category || "");
+
+      if (p.variants && p.variants.length > 0) {
+        for (const v of p.variants) {
+          const normVarSku = normalizeSearch(v.sku || "");
+          const normVarColor = normalizeSearch(v.color || "");
+          const normVarSize = normalizeSearch(v.size || "");
+          const searchableBlob = `${normName} ${normCode} ${normCat} ${normVarSku} ${normVarColor} ${normVarSize}`;
+
+          if (terms.length === 0 || terms.every((t) => searchableBlob.includes(t))) {
+            let score = 0;
+            if (rawQuery) {
+              if (normVarSku && normVarSku === rawQuery) score += 1000;
+              else if (normVarSku && normVarSku.includes(rawQuery)) score += 450;
+              if (normCode && normCode === rawQuery) score += 300;
+              if (normName.includes(rawQuery)) score += 200;
+              if (terms.some((t) => normVarColor.includes(t))) score += 150;
+              if (terms.some((t) => normVarSize.includes(t))) score += 100;
+            }
+            if (getVariantStockTotal(p, v) > 0) score += 20;
+            results.push({ product: p, variant: v, score });
+          }
+        }
+      } else {
+        const searchableBlob = `${normName} ${normCode} ${normCat}`;
+        if (terms.length === 0 || terms.every((t) => searchableBlob.includes(t))) {
+          let score = 0;
+          if (rawQuery) {
+            if (normCode && normCode === rawQuery) score += 1000;
+            if (normName.includes(rawQuery)) score += 200;
+          }
+          if (getVariantStockTotal(p, null) > 0) score += 20;
+          results.push({ product: p, variant: undefined, score });
+        }
+      }
+    }
+
+    if (rawQuery) {
+      results.sort((a, b) => b.score - a.score);
+    }
+    return results;
+  })();
 
   // Unique categories list for Buscador Pro Filter
   const uniqueCategories = Array.from(
@@ -551,17 +628,20 @@ export default function ComboComponentsBuilder({
                                   <div className="space-y-3">
                                     <div className="flex flex-wrap gap-2">
                                       {specificComponents.map((c, idxComp) => {
-                                        const pObj = products.find(p => p.id === c.productId);
-                                        const compVariantObj = pObj?.variants?.find(vObj => vObj.id === c.variantId);
+                                        const pObj = products.find((p) => String(p.id) === String(c.productId));
+                                        const compVariantObj = pObj?.variants?.find(
+                                          (vObj) => String(vObj.id) === String(c.variantId)
+                                        );
+                                        const chipImg = getVariantImage(pObj, compVariantObj);
                                         return (
                                           <div 
                                             key={idxComp} 
                                             className="inline-flex items-center gap-1.5 pl-2 py-0.5 pr-0.5 rounded-lg bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-[11px] font-bold text-slate-850 dark:text-zinc-200 shadow-xs"
                                           >
-                                            {pObj?.imageUrl && (
+                                            {(compVariantObj?.imageUrl || compVariantObj?.imagenes?.[0] || pObj?.imageUrl) && (
                                               <img
-                                                src={pObj.imageUrl}
-                                                alt={pObj.name}
+                                                src={chipImg}
+                                                alt={pObj?.name || "Componente"}
                                                 className="h-5 w-5 object-cover rounded border border-slate-100 dark:border-zinc-800 shrink-0"
                                                 referrerPolicy="no-referrer"
                                               />
@@ -570,6 +650,7 @@ export default function ComboComponentsBuilder({
                                             {compVariantObj && (
                                               <span className="text-[9px] text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-100/60 dark:border-indigo-900/30 px-1.5 py-0.2 rounded font-mono font-bold">
                                                 {compVariantObj.color} / {compVariantObj.size}
+                                                {compVariantObj.sku ? ` • ${compVariantObj.sku}` : ""}
                                               </span>
                                             )}
                                             <span className="text-blue-600 dark:text-blue-400 font-extrabold px-1.5 py-0.5 bg-blue-50 dark:bg-zinc-950 border border-blue-100 dark:border-zinc-800 rounded font-mono">
@@ -620,7 +701,7 @@ export default function ComboComponentsBuilder({
       )}
 
       {/* 2. FORMULARIO INTERACTIVO PARA AGREGAR COMPONENTES (PRO CON IMÁGENES) */}
-      <div className="p-4 rounded-xl border border-blue-100 dark:border-zinc-800 bg-blue-50/20 dark:bg-zinc-900/10 space-y-3.5">
+      <div className="relative z-40 p-4 rounded-xl border border-blue-100 dark:border-zinc-800 bg-blue-50/20 dark:bg-zinc-900/10 space-y-3.5">
         <div className="flex items-center gap-2 text-blue-600 dark:text-blue-400 font-extrabold text-xs uppercase tracking-wider">
           <Layers className="h-4 w-4" />
           <span>2. Agregar Componente al Combo</span>
@@ -629,12 +710,12 @@ export default function ComboComponentsBuilder({
         <div className="grid grid-cols-1 gap-4">
           {/* SEARCHER PRO WITH IMAGES */}
           {!selectedProduct ? (
-            <div className="relative" ref={dropdownRef}>
+            <div className="relative z-50" ref={dropdownRef}>
               <label className="block text-[9px] font-extrabold text-slate-500 dark:text-zinc-400 uppercase tracking-widest mb-1.5">
                 Buscar Producto Simple
               </label>
               <div className="relative">
-                <Search className="absolute left-3 top-2.5 h-4 w-4 text-zinc-400" />
+                <Search className="absolute left-3 top-2.5 h-4 w-4 text-zinc-400 pointer-events-none" />
                 <input
                   type="text"
                   placeholder="Escribe el nombre, código o categoría para buscar..."
@@ -646,51 +727,81 @@ export default function ComboComponentsBuilder({
                   }}
                   className="w-full pl-9 pr-10 py-2.5 bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg text-xs outline-none text-slate-900 dark:text-white font-semibold focus:ring-1 focus:ring-blue-500 focus:border-blue-500 transition-all"
                 />
-                <ChevronDown className="absolute right-3 top-2.5 h-4 w-4 text-zinc-400 pointer-events-none" />
+                {searchQuery ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery("");
+                      setIsDropdownOpen(true);
+                    }}
+                    className="absolute right-2.5 top-2 p-0.5 text-zinc-400 hover:text-zinc-700 dark:hover:text-white rounded cursor-pointer"
+                    title="Limpiar búsqueda"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <ChevronDown className="absolute right-3 top-2.5 h-4 w-4 text-zinc-400 pointer-events-none" />
+                )}
               </div>
 
               {/* FLOATING DROPDOWN LIST */}
               {isDropdownOpen && (
-                <div className="absolute z-50 left-0 right-0 mt-1 max-h-64 overflow-y-auto bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-lg shadow-xl divide-y divide-slate-100 dark:divide-zinc-850">
-                  {filteredSearchProducts.length === 0 ? (
+                <div className="absolute z-[80] left-0 right-0 mt-1.5 max-h-72 overflow-y-auto custom-scrollbar bg-white dark:bg-zinc-950 border border-slate-300 dark:border-indigo-500/40 rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.65)] divide-y divide-slate-100 dark:divide-zinc-800">
+                  {searchEntries.length === 0 ? (
                     <div className="p-4 text-center text-zinc-400 italic text-xs">
                       No se encontraron productos simples...
                     </div>
                   ) : (
-                    filteredSearchProducts.map((p) => {
-                      const totalStock = (p.stockPinamar || 0) + (p.stockMontevideo || 0);
+                    searchEntries.map(({ product: p, variant: v }, entryIdx) => {
+                      const entryStock = getVariantStockTotal(p, v);
+                      const entrySku = getVariantSku(p, v);
+                      const entryImg = getVariantImage(p, v);
+                      const entryPrice = v?.price ?? p.price;
                       return (
                         <button
-                          key={p.id}
+                          key={`${p.id}-${v?.id || entryIdx}`}
                           type="button"
                           onClick={() => {
                             setSelectedProductId(p.id);
-                            setSelectedVariantId("");
+                            setSelectedVariantId(v?.id ? String(v.id) : "");
                             setIsDropdownOpen(false);
                             setSearchQuery("");
                           }}
-                          className="w-full text-left p-2.5 hover:bg-slate-50 dark:hover:bg-zinc-900 flex items-center gap-3 transition-colors"
+                          className="w-full text-left p-2.5 hover:bg-slate-50 dark:hover:bg-zinc-900 flex items-center gap-3 transition-colors cursor-pointer"
                         >
-                          {/* Product Image Thumbnail */}
+                          {/* Product / Variant Image Thumbnail */}
                           <img
-                            src={p.imageUrl || "https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&w=80&q=80"}
-                            alt={p.name}
-                            className="h-10 w-10 object-cover rounded border border-slate-100 dark:border-zinc-800"
+                            src={entryImg}
+                            alt={v ? `${p.name} - ${v.color}` : p.name}
+                            className="h-10 w-10 object-cover rounded border border-slate-100 dark:border-zinc-800 shrink-0"
                             referrerPolicy="no-referrer"
                           />
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center justify-between gap-2">
-                              <span className="font-bold text-xs text-slate-900 dark:text-white truncate">
-                                {p.name}
-                              </span>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                                  {p.name}
+                                </span>
+                                {v && (
+                                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9px] font-bold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60 rounded shrink-0">
+                                    {v.colorCode && (
+                                      <span
+                                        className="w-2 h-2 rounded-full border border-black/15 dark:border-white/20"
+                                        style={{ backgroundColor: v.colorCode }}
+                                      />
+                                    )}
+                                    {v.color} / {v.size}
+                                  </span>
+                                )}
+                              </div>
                               <span className="text-[10px] font-mono font-bold text-blue-600 dark:text-blue-400 shrink-0">
-                                ${Math.round(p.price)}
+                                ${Math.round(entryPrice)}
                               </span>
                             </div>
                             <div className="flex items-center gap-2 mt-0.5 flex-wrap">
-                              {p.codigo && (
-                                <span className="px-1.5 py-0.5 text-[8px] font-bold font-mono bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400 rounded">
-                                  {p.codigo}
+                              {entrySku && (
+                                <span className="px-1.5 py-0.5 text-[8px] font-bold font-mono bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 rounded">
+                                  {entrySku}
                                 </span>
                               )}
                               {p.isCombo && (
@@ -712,7 +823,7 @@ export default function ComboComponentsBuilder({
                                 {p.category}
                               </span>
                               <span className="ml-auto text-[9.5px] font-semibold text-zinc-400">
-                                Stock: <span className={totalStock > 0 ? "text-emerald-500" : "text-rose-500"}>{totalStock}</span>
+                                Stock: <span className={entryStock > 0 ? "text-emerald-500" : "text-rose-500"}>{entryStock}</span>
                               </span>
                             </div>
                           </div>
@@ -727,9 +838,9 @@ export default function ComboComponentsBuilder({
             /* SELECTED PRODUCT PRESENTATION CARD */
             <div className="bg-white dark:bg-zinc-950 p-3.5 rounded-xl border border-blue-100 dark:border-zinc-800/80 shadow-sm flex flex-col md:flex-row md:items-center gap-4 animate-fade-in">
               <img
-                src={selectedProduct.imageUrl || "https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&w=80&q=80"}
-                alt={selectedProduct.name}
-                className="h-12 w-12 object-cover rounded-lg border border-slate-100 dark:border-zinc-850 self-start md:self-center"
+                src={getVariantImage(selectedProduct, selectedVariant)}
+                alt={selectedVariant ? `${selectedProduct.name} - ${selectedVariant.color}` : selectedProduct.name}
+                className="h-12 w-12 object-cover rounded-lg border border-slate-100 dark:border-zinc-850 self-start md:self-center shrink-0"
                 referrerPolicy="no-referrer"
               />
               
@@ -738,9 +849,20 @@ export default function ComboComponentsBuilder({
                   <h4 className="font-extrabold text-xs text-slate-900 dark:text-white">
                     {selectedProduct.name}
                   </h4>
-                  {selectedProduct.codigo && (
+                  {getVariantSku(selectedProduct, selectedVariant) && (
                     <span className="px-1.5 py-0.5 text-[9px] font-bold font-mono bg-slate-100 dark:bg-zinc-800 text-slate-600 dark:text-zinc-300 rounded">
-                      {selectedProduct.codigo}
+                      {getVariantSku(selectedProduct, selectedVariant)}
+                    </span>
+                  )}
+                  {selectedVariant && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[9px] font-bold bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60 rounded">
+                      {selectedVariant.colorCode && (
+                        <span
+                          className="w-2 h-2 rounded-full border border-black/15 dark:border-white/20"
+                          style={{ backgroundColor: selectedVariant.colorCode }}
+                        />
+                      )}
+                      {selectedVariant.color} / {selectedVariant.size}
                     </span>
                   )}
                   <span className="px-1.5 py-0.5 text-[9px] font-bold bg-blue-50 dark:bg-zinc-900 text-blue-600 dark:text-blue-400 rounded-full">
@@ -749,7 +871,7 @@ export default function ComboComponentsBuilder({
                 </div>
                 <p className="text-[10px] text-zinc-400 mt-1">
                   Costo Compra: <span className="font-mono text-zinc-500 dark:text-zinc-300">${selectedProduct.precioCompra || 0}</span> | 
-                  Venta: <span className="font-mono text-blue-500">${selectedProduct.price}</span>
+                  Venta: <span className="font-mono text-blue-500">${selectedVariant?.price ?? selectedProduct.price}</span>
                 </p>
               </div>
 
@@ -785,8 +907,8 @@ export default function ComboComponentsBuilder({
                   >
                     <option value="">-- Seleccionar variante --</option>
                     {selectedProductVariants.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.color} / Talle: {v.size} (Stk: P:{v.stockPinamar || 0} | M:{v.stockMontevideo || 0})
+                      <option key={v.id} value={v.id ? String(v.id) : ""}>
+                        {v.color} / Talle: {v.size}{v.sku ? ` • ${v.sku}` : ""} (Stk: P:{v.stockPinamar || 0} | M:{v.stockMontevideo || 0})
                       </option>
                     ))}
                   </select>
@@ -879,7 +1001,7 @@ export default function ComboComponentsBuilder({
       </div>
 
       {/* 3. TABLA DE COMPONENTES AGREGADOS */}
-      <div className="border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden bg-white dark:bg-zinc-950 shadow-sm">
+      <div className="relative z-0 border border-slate-200 dark:border-zinc-800 rounded-xl overflow-hidden bg-white dark:bg-zinc-950 shadow-sm">
         <div className="px-4 py-3 bg-slate-50 dark:bg-zinc-900/60 border-b border-slate-200 dark:border-zinc-850 flex items-center justify-between">
           <span className="text-xs font-extrabold text-slate-800 dark:text-zinc-200 uppercase tracking-wider">
             Componentes del Combo ({components.length})
@@ -911,18 +1033,20 @@ export default function ComboComponentsBuilder({
               </tr>
             ) : (
               components.map((c, idx) => {
-                const prod = products.find((p) => p.id === c.productId);
+                const prod = products.find((p) => String(p.id) === String(c.productId));
                 if (!prod) return null;
 
-                let variantObj = null;
+                let variantObj: ProductVariant | undefined;
                 if (c.variantId) {
-                  variantObj = prod.variants?.find((v) => v.id === c.variantId);
+                  variantObj = prod.variants?.find((v) => String(v.id) === String(c.variantId));
                 }
 
                 const name = prod.name;
                 const variantText = variantObj
                   ? `${variantObj.color} / Talle: ${variantObj.size}`
                   : "Estándar / Sin variantes";
+                const displayImg = getVariantImage(prod, variantObj);
+                const displaySku = getVariantSku(prod, variantObj);
 
                 const costUnit = prod.precioCompra || 0;
                 const costTotal = costUnit * c.quantity;
@@ -932,8 +1056,8 @@ export default function ComboComponentsBuilder({
                     <td className="p-3">
                       <div className="flex items-center gap-2.5">
                         <img 
-                          src={prod.imageUrl || "https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&w=60&q=80"}
-                          alt={name}
+                          src={displayImg}
+                          alt={variantObj ? `${name} - ${variantObj.color}` : name}
                           className="h-8 w-8 object-cover rounded border border-slate-100 dark:border-zinc-850 shrink-0"
                           referrerPolicy="no-referrer"
                         />
@@ -941,16 +1065,24 @@ export default function ComboComponentsBuilder({
                           <span className="font-bold text-slate-800 dark:text-zinc-200 block truncate">
                             {name}
                           </span>
-                          {prod.codigo && (
+                          {displaySku && (
                             <span className="text-[9px] font-mono font-semibold text-zinc-400">
-                              SKU: {prod.codigo}
+                              SKU: {displaySku}
                             </span>
                           )}
                         </div>
                       </div>
                     </td>
                     <td className="p-3 font-semibold text-zinc-500 dark:text-zinc-400">
-                      {variantText}
+                      <div className="inline-flex items-center gap-1.5">
+                        {variantObj?.colorCode && (
+                          <span
+                            className="w-2.5 h-2.5 rounded-full border border-black/15 dark:border-white/20 shrink-0"
+                            style={{ backgroundColor: variantObj.colorCode }}
+                          />
+                        )}
+                        <span>{variantText}</span>
+                      </div>
                     </td>
                     <td className="p-3 text-center">
                       {c.comboColor ? (
@@ -1064,34 +1196,30 @@ export default function ComboComponentsBuilder({
 
                 {/* Filtered Products List */}
                 <div className="flex-1 overflow-y-auto border border-slate-150 dark:border-zinc-850 rounded-xl divide-y divide-slate-100 dark:divide-zinc-900 bg-slate-50/20 dark:bg-zinc-900/10 min-h-[250px] max-h-[50vh]">
-                  {availableProducts.filter((p) => {
-                    const query = modalSearchQuery.toLowerCase().trim();
-                    const categoryMatch = !modalSelectedCategory || p.category === modalSelectedCategory;
-                    if (!categoryMatch) return false;
-                    if (!query) return true;
-                    return (
-                      p.name.toLowerCase().includes(query) ||
-                      (p.codigo || "").toLowerCase().includes(query) ||
-                      p.category.toLowerCase().includes(query) ||
-                      (p.variants || []).some(v => (v.sku || "").toLowerCase().includes(query))
-                    );
-                  }).length === 0 ? (
-                    <div className="p-8 text-center text-zinc-400 italic text-xs">
-                      No se encontraron artículos simples con los filtros actuales.
-                    </div>
-                  ) : (
-                    availableProducts.filter((p) => {
-                      const query = modalSearchQuery.toLowerCase().trim();
+                  {(() => {
+                    const modalTerms = normalizeSearch(modalSearchQuery).split(/\s+/).filter(Boolean);
+                    const modalFiltered = availableProducts.filter((p) => {
                       const categoryMatch = !modalSelectedCategory || p.category === modalSelectedCategory;
                       if (!categoryMatch) return false;
-                      if (!query) return true;
-                      return (
-                        p.name.toLowerCase().includes(query) ||
-                        (p.codigo || "").toLowerCase().includes(query) ||
-                        p.category.toLowerCase().includes(query) ||
-                        (p.variants || []).some(v => (v.sku || "").toLowerCase().includes(query))
+                      if (modalTerms.length === 0) return true;
+                      const variantBlob = (p.variants || [])
+                        .map((v) => `${v.sku || ""} ${v.color || ""} ${v.size || ""}`)
+                        .join(" ");
+                      const fullText = normalizeSearch(
+                        `${p.name || ""} ${p.codigo || ""} ${p.category || ""} ${variantBlob}`
                       );
-                    }).map((p) => {
+                      return modalTerms.every((t) => fullText.includes(t));
+                    });
+
+                    if (modalFiltered.length === 0) {
+                      return (
+                        <div className="p-8 text-center text-zinc-400 italic text-xs">
+                          No se encontraron artículos simples con los filtros actuales.
+                        </div>
+                      );
+                    }
+
+                    return modalFiltered.map((p) => {
                       const totalStock = (p.stockPinamar || 0) + (p.stockMontevideo || 0);
                       const hasVariants = p.variants && p.variants.length > 0;
 
@@ -1099,7 +1227,7 @@ export default function ComboComponentsBuilder({
                         <div key={p.id} className="p-3 bg-white dark:bg-zinc-950 hover:bg-slate-50 dark:hover:bg-zinc-900/40 transition-colors flex flex-col md:flex-row md:items-start justify-between gap-3 text-xs">
                           <div className="flex items-start gap-2.5 min-w-0 flex-1">
                             <img
-                              src={p.imageUrl || "https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&w=60&q=80"}
+                              src={p.imageUrl || DEFAULT_THUMBNAIL}
                               alt={p.name}
                               className="h-10 w-10 object-cover rounded border border-slate-150 dark:border-zinc-850 shrink-0"
                               referrerPolicy="no-referrer"
@@ -1127,24 +1255,41 @@ export default function ComboComponentsBuilder({
                                 </span>
                                 <div className="grid grid-cols-1 gap-1.5">
                                   {p.variants?.map((pv) => {
-                                    const pvQty = modalQuantities[pv.id] || 1;
+                                    const pvKey = String(pv.id || pv.sku || `${p.id}-${pv.color}-${pv.size}`);
+                                    const pvQty = modalQuantities[pvKey] || 1;
+                                    const pvImg = getVariantImage(p, pv);
                                     return (
-                                      <div key={pv.id} className="flex items-center justify-between gap-3 p-1.5 bg-slate-50 dark:bg-zinc-900 rounded border border-slate-200 dark:border-zinc-800">
-                                        <div className="text-[10.5px]">
-                                          <span className="font-bold text-slate-700 dark:text-zinc-300">
-                                            {pv.color} / {pv.size}
-                                          </span>
-                                          <span className="text-[9px] text-zinc-400 block font-mono">
-                                            Stk: Pinamar: {pv.stockPinamar || 0} | Mvd: {pv.stockMontevideo || 0}
-                                          </span>
+                                      <div key={pvKey} className="flex items-center justify-between gap-3 p-1.5 bg-slate-50 dark:bg-zinc-900 rounded border border-slate-200 dark:border-zinc-800">
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <img
+                                            src={pvImg}
+                                            alt={`${p.name} - ${pv.color}`}
+                                            className="h-7 w-7 object-cover rounded border border-slate-200 dark:border-zinc-700 shrink-0"
+                                            referrerPolicy="no-referrer"
+                                          />
+                                          <div className="text-[10.5px] min-w-0">
+                                            <div className="flex items-center gap-1.5 flex-wrap">
+                                              <span className="font-bold text-slate-700 dark:text-zinc-300">
+                                                {pv.color} / {pv.size}
+                                              </span>
+                                              {pv.sku && (
+                                                <span className="text-[9px] font-mono font-bold px-1 py-0.2 rounded bg-white dark:bg-zinc-800 text-zinc-500 dark:text-zinc-300 border border-slate-200 dark:border-zinc-700">
+                                                  {pv.sku}
+                                                </span>
+                                              )}
+                                            </div>
+                                            <span className="text-[9px] text-zinc-400 block font-mono">
+                                              Stk: Pinamar: {pv.stockPinamar || 0} | Mvd: {pv.stockMontevideo || 0}
+                                            </span>
+                                          </div>
                                         </div>
 
-                                        <div className="flex items-center gap-2">
+                                        <div className="flex items-center gap-2 shrink-0">
                                           {/* Quantity Selector */}
                                           <div className="flex items-center border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 rounded overflow-hidden">
                                             <button
                                               type="button"
-                                              onClick={() => setModalQuantities(prev => ({ ...prev, [pv.id]: Math.max(1, pvQty - 1) }))}
+                                              onClick={() => setModalQuantities(prev => ({ ...prev, [pvKey]: Math.max(1, pvQty - 1) }))}
                                               className="px-1.5 py-0.5 text-zinc-500 hover:bg-slate-100 dark:hover:bg-zinc-900 font-bold"
                                             >
                                               -
@@ -1154,7 +1299,7 @@ export default function ComboComponentsBuilder({
                                             </span>
                                             <button
                                               type="button"
-                                              onClick={() => setModalQuantities(prev => ({ ...prev, [pv.id]: pvQty + 1 }))}
+                                              onClick={() => setModalQuantities(prev => ({ ...prev, [pvKey]: pvQty + 1 }))}
                                               className="px-1.5 py-0.5 text-zinc-500 hover:bg-slate-100 dark:hover:bg-zinc-900 font-bold"
                                             >
                                               +
@@ -1164,7 +1309,7 @@ export default function ComboComponentsBuilder({
                                           <button
                                             type="button"
                                             onClick={() => {
-                                              handleAddInlineComponent(activeVariantForModal.color, activeVariantForModal.size, p.id, pv.id, pvQty);
+                                              handleAddInlineComponent(activeVariantForModal.color, activeVariantForModal.size, p.id, pv.id ? String(pv.id) : undefined, pvQty);
                                             }}
                                             className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded font-bold text-[10px] cursor-pointer transition-colors shadow-xs"
                                           >
@@ -1219,8 +1364,8 @@ export default function ComboComponentsBuilder({
                           </div>
                         </div>
                       );
-                    })
-                  )}
+                    });
+                  })()}
                 </div>
               </div>
 
@@ -1258,16 +1403,20 @@ export default function ComboComponentsBuilder({
                         : (c.comboSize === activeVariantForModal.size);
                       return isMatchColor && isMatchSize;
                     }).map((c, idxComp) => {
-                      const pObj = products.find(p => p.id === c.productId);
+                      const pObj = products.find((p) => String(p.id) === String(c.productId));
                       if (!pObj) return null;
-                      const compVariantObj = pObj.variants?.find(vObj => vObj.id === c.variantId);
+                      const compVariantObj = pObj.variants?.find(
+                        (vObj) => String(vObj.id) === String(c.variantId)
+                      );
+                      const compImg = getVariantImage(pObj, compVariantObj);
+                      const compSku = getVariantSku(pObj, compVariantObj);
 
                       return (
                         <div key={idxComp} className="p-2.5 bg-white dark:bg-zinc-950 rounded-xl border border-slate-150 dark:border-zinc-850 flex items-center justify-between gap-3 text-xs shadow-xs">
                           <div className="flex items-center gap-2 min-w-0">
                             <img
-                              src={pObj.imageUrl || "https://images.unsplash.com/photo-1441986300917-64674bd600d8?auto=format&fit=crop&w=40&q=80"}
-                              alt={pObj.name}
+                              src={compImg}
+                              alt={compVariantObj ? `${pObj.name} - ${compVariantObj.color}` : pObj.name}
                               className="h-8 w-8 object-cover rounded border border-slate-100 shrink-0"
                               referrerPolicy="no-referrer"
                             />
@@ -1275,11 +1424,18 @@ export default function ComboComponentsBuilder({
                               <span className="font-bold text-slate-800 dark:text-zinc-200 block truncate text-[11px]">
                                 {pObj.name}
                               </span>
-                              {compVariantObj && (
-                                <span className="text-[9px] text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-100/60 dark:border-indigo-900/30 px-1 py-0.2 rounded font-mono font-bold block w-fit mt-0.5">
-                                  {compVariantObj.color} / {compVariantObj.size}
-                                </span>
-                              )}
+                              <div className="flex items-center gap-1 flex-wrap mt-0.5">
+                                {compVariantObj && (
+                                  <span className="text-[9px] text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-100/60 dark:border-indigo-900/30 px-1 py-0.2 rounded font-mono font-bold">
+                                    {compVariantObj.color} / {compVariantObj.size}
+                                  </span>
+                                )}
+                                {compSku && (
+                                  <span className="text-[8.5px] font-mono text-zinc-400">
+                                    {compSku}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
 

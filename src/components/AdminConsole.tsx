@@ -4962,11 +4962,13 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                         e.preventDefault();
                       }
                     }}
-                    className="bg-[#0c1325] border-2 border-[#D4A55A]/30 rounded-3xl p-6 sm:p-8 shadow-2xl shadow-black/60 space-y-8 relative overflow-hidden backdrop-blur-md"
+                    className="bg-[#0c1325] border-2 border-[#D4A55A]/30 rounded-3xl p-6 sm:p-8 shadow-2xl shadow-black/60 space-y-8 relative backdrop-blur-md"
                   >
                     {/* Background ambient decorative glows */}
-                    <div className="absolute top-0 right-0 w-64 h-64 bg-[#D4A55A]/5 rounded-full filter blur-3xl pointer-events-none" />
-                    <div className="absolute bottom-0 left-0 w-64 h-64 bg-[#5346ff]/5 rounded-full filter blur-3xl pointer-events-none" />
+                    <div className="absolute inset-0 overflow-hidden rounded-3xl pointer-events-none">
+                      <div className="absolute top-0 right-0 w-64 h-64 bg-[#D4A55A]/5 rounded-full filter blur-3xl pointer-events-none" />
+                      <div className="absolute bottom-0 left-0 w-64 h-64 bg-[#5346ff]/5 rounded-full filter blur-3xl pointer-events-none" />
+                    </div>
 
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#D4A55A]/15 pb-5 relative z-10">
                       <div className="flex items-center gap-3">
@@ -6101,30 +6103,32 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                     )}
 
                     {newProductStep === 3 && (
-                      <div key="new-step-3" className="space-y-4 animate-fade-in unique-step-three">
+                      <div key="new-step-3" className="space-y-4 animate-fade-in unique-step-three relative z-20">
                         {newProduct.isCombo ? (
-                          <ComboComponentsBuilder
-                            products={store.products}
-                            components={newProduct.comboComponents || []}
-                            onChange={(comps) => {
-                              const purchaseCost = getComboPurchaseCost(comps);
-                              setNewProduct({
-                                ...newProduct,
-                                comboComponents: comps,
-                                precioCompra: purchaseCost,
-                                precioCon40: purchaseCost * 1.40
-                              });
-                            }}
-                            colors={newProduct.colors || []}
-                            sizes={newProduct.sizes || []}
-                            onColorsChange={(cols) => setNewProduct({ ...newProduct, colors: cols })}
-                            onSizesChange={(szs) => setNewProduct({ ...newProduct, sizes: szs })}
-                            variants={newProduct.variants || []}
-                            onVariantsChange={(vars) => setNewProduct({ ...newProduct, variants: vars })}
-                            baseCodigo={newProduct.codigo || "COMBO"}
-                            galleryImages={[newProduct.imageUrl, ...(newProduct.imagenes || [])].filter(Boolean)}
-                            showToast={showToast}
-                          />
+                          <div className="relative z-30">
+                            <ComboComponentsBuilder
+                              products={store.products}
+                              components={newProduct.comboComponents || []}
+                              onChange={(comps) => {
+                                const purchaseCost = getComboPurchaseCost(comps);
+                                setNewProduct({
+                                  ...newProduct,
+                                  comboComponents: comps,
+                                  precioCompra: purchaseCost,
+                                  precioCon40: purchaseCost * 1.40
+                                });
+                              }}
+                              colors={newProduct.colors || []}
+                              sizes={newProduct.sizes || []}
+                              onColorsChange={(cols) => setNewProduct({ ...newProduct, colors: cols })}
+                              onSizesChange={(szs) => setNewProduct({ ...newProduct, sizes: szs })}
+                              variants={newProduct.variants || []}
+                              onVariantsChange={(vars) => setNewProduct({ ...newProduct, variants: vars })}
+                              baseCodigo={newProduct.codigo || "COMBO"}
+                              galleryImages={[newProduct.imageUrl, ...(newProduct.imagenes || [])].filter(Boolean)}
+                              showToast={showToast}
+                            />
+                          </div>
                         ) : (
                           <>
                             {/* Talles y Colores Configuration Panel */}
@@ -7029,12 +7033,14 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                     </div>
                           </>
                         )}
-                        <Suspense fallback={<div className="p-3 text-xs text-zinc-400">Cargando control de rotación...</div>}>
-                          <CardRotationImagesSelector
-                            product={newProduct}
-                            onChange={(nextImages) => setNewProduct((prev) => ({ ...prev, cardRotationImages: nextImages }))}
-                          />
-                        </Suspense>
+                        <div className="relative z-10">
+                          <Suspense fallback={<div className="p-3 text-xs text-zinc-400">Cargando control de rotación...</div>}>
+                            <CardRotationImagesSelector
+                              product={newProduct}
+                              onChange={(nextImages) => setNewProduct((prev) => ({ ...prev, cardRotationImages: nextImages }))}
+                            />
+                          </Suspense>
+                        </div>
                   </div>
                 )}
 
@@ -8222,9 +8228,9 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
 
                     {/* Talles y Colores Configuration Panel */}
                     {editingProductStep === 3 && (
-                      <div key="edit-step-3" className="space-y-4 animate-fade-in unique-step-three w-full">
+                      <div key="edit-step-3" className="space-y-4 animate-fade-in unique-step-three w-full relative z-20">
                         {editingProduct.isCombo ? (
-                          <div className="p-4 bg-white dark:bg-zinc-950 rounded-xl border border-slate-200 dark:border-zinc-800 w-full mb-4">
+                          <div className="relative z-30 p-4 bg-white dark:bg-zinc-950 rounded-xl border border-slate-200 dark:border-zinc-800 w-full mb-4">
                             <ComboComponentsBuilder
                               products={store.products}
                               components={editingProduct.comboComponents || []}
@@ -9171,16 +9177,18 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                     </div>
                   </>
                 )}
-                        <Suspense fallback={<div className="p-3 text-xs text-zinc-400">Cargando control de rotación...</div>}>
-                          <CardRotationImagesSelector
-                            product={editingProduct}
-                            onChange={(nextImages) =>
-                              setEditingProduct((prev: Product | null) =>
-                                prev ? { ...prev, cardRotationImages: nextImages } : prev
-                              )
-                            }
-                          />
-                        </Suspense>
+                        <div className="relative z-10">
+                          <Suspense fallback={<div className="p-3 text-xs text-zinc-400">Cargando control de rotación...</div>}>
+                            <CardRotationImagesSelector
+                              product={editingProduct}
+                              onChange={(nextImages) =>
+                                setEditingProduct((prev: Product | null) =>
+                                  prev ? { ...prev, cardRotationImages: nextImages } : prev
+                                )
+                              }
+                            />
+                          </Suspense>
+                        </div>
                       </div>
                     )}
 
