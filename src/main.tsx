@@ -33,6 +33,44 @@ if (typeof window !== "undefined") {
       event.stopImmediatePropagation();
     }
   }, true);
+
+  // Guard DOM reconciliation against browser extensions (e.g. Google Translate <font> wrappers)
+  // that reparent text nodes and would otherwise trigger React NotFoundError on removeChild/insertBefore.
+  if (typeof Node === "function" && Node.prototype) {
+    const originalRemoveChild = Node.prototype.removeChild;
+    Node.prototype.removeChild = function <T extends Node>(child: T): T {
+      if (child && child.parentNode !== this) {
+        if (child.parentNode && this.contains(child)) {
+          const actualParent = child.parentNode;
+          const removed = originalRemoveChild.call(actualParent, child) as T;
+          let curr: Node | null = actualParent;
+          while (curr && curr !== this && curr.nodeName === "FONT" && curr.childNodes.length === 0) {
+            const p = curr.parentNode;
+            if (p) originalRemoveChild.call(p, curr);
+            curr = p;
+          }
+          return removed;
+        }
+        return child;
+      }
+      return originalRemoveChild.call(this, child) as T;
+    };
+
+    const originalInsertBefore = Node.prototype.insertBefore;
+    Node.prototype.insertBefore = function <T extends Node>(newNode: T, referenceNode: Node | null): T {
+      if (referenceNode && referenceNode.parentNode !== this) {
+        if (this.contains(referenceNode)) {
+          let topWrapper: Node = referenceNode;
+          while (topWrapper.parentNode && topWrapper.parentNode !== this) {
+            topWrapper = topWrapper.parentNode;
+          }
+          return originalInsertBefore.call(this, newNode, topWrapper) as T;
+        }
+        return originalInsertBefore.call(this, newNode, null) as T;
+      }
+      return originalInsertBefore.call(this, newNode, referenceNode) as T;
+    };
+  }
 }
 
 createRoot(document.getElementById('root')!).render(

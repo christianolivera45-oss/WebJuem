@@ -574,6 +574,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
         const next = [
           ...prev,
           {
+            _uid: `item-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
             productId: item.product.id,
             variantId: item.variant?.id || undefined,
             productName: item.product.name,
@@ -709,10 +710,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     }
 
     const orderIsML = isMercadoLibreChannel(order.canal);
-    const prefilledItems = (order.items || []).map(i => {
+    const prefilledItems = (order.items || []).map((i, itemIdx) => {
       const prod = productsList.find(p => String(p.id) === String(i.productId));
       const costInfo = resolveOrderItemUnitCost(i, productLookup);
       return {
+        _uid: i.id || `edit-${order.id}-${i.productId || "p"}-${i.variantId || "v"}-${itemIdx}`,
         productId: i.productId,
         variantId: i.variantId,
         productName: i.productName,
@@ -1097,7 +1099,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
   };
 
   return (
-    <div className="w-full space-y-6 animate-fade-in relative">
+    <div translate="no" className="w-full space-y-6 animate-fade-in relative notranslate">
       
       {/* MONTH & YEAR SELECTOR FOR MONTHLY SALES */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-zinc-900/40 backdrop-blur-md border border-zinc-850/80 rounded-2xl shadow-sm">
@@ -1887,7 +1889,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                         </span>
                                       </div>
                                       <span className="text-[10px] text-zinc-400 font-mono font-medium">
-                                        Fórmula: Precio Producto - Cargos por Venta - Cargo Mercado Envíos{(order.shippingCost || 0) > 0 ? " + Envío" : ""}
+                                        <span>Fórmula: Precio Producto - Cargos por Venta - Cargo Mercado Envíos</span>
+                                        {(order.shippingCost || 0) > 0 && <span> + Envío</span>}
                                       </span>
                                     </div>
 
@@ -2268,8 +2271,9 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
       {/* REGISTRAR NUEVA VENTA MODAL */}
       {isModalOpen && typeof document !== "undefined" && createPortal(
-        <div 
-          className="fixed inset-0 z-[99999] bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 overflow-y-auto animate-in fade-in duration-200"
+        <div
+          translate="no"
+          className="fixed inset-0 z-[99999] bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-6 overflow-y-auto animate-in fade-in duration-200 notranslate"
           onMouseDown={(e) => {
             modalBackdropMouseDownRef.current = (e.target === e.currentTarget);
           }}
@@ -2343,7 +2347,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                         const productImg = res.variant?.imageUrl || res.product?.imageUrl;
                         return (
                           <div
-                            key={idx}
+                            key={`${res.product?.id ?? "p"}-${res.variant?.id ?? res.sku ?? idx}`}
                             onClick={() => handleAddProductToSale(res)}
                             className="p-3 hover:bg-indigo-500/10 cursor-pointer text-xs flex justify-between items-center transition-colors border-b border-zinc-900/50"
                           >
@@ -2370,7 +2374,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                               <span className="font-bold text-indigo-400 font-mono">
                                 $ {((newSaleCanal && newSaleCanal.toLowerCase() === "mercado libre" && res.product.precioVentaML) ? res.product.precioVentaML : res.price).toLocaleString("es-AR")}
                               </span>
-                              {newSaleCanal && newSaleCanal.toLowerCase() === "mercado libre" && res.product.precioVentaML && (
+                              {Boolean(newSaleCanal && newSaleCanal.toLowerCase() === "mercado libre" && res.product.precioVentaML) && (
                                 <span className="block text-[8px] uppercase tracking-wider text-amber-500 font-black mt-0.5">Precio ML</span>
                               )}
                               <span className="block text-[8px] uppercase tracking-wider text-zinc-500 mt-0.5 font-bold">
@@ -2427,7 +2431,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                       }
 
                       return (
-                        <div key={idx} className="p-3.5 bg-zinc-950/40 rounded-xl border border-zinc-800/70 space-y-2.5 hover:border-zinc-750 transition-all">
+                        <div key={item._uid || `${item.productId ?? "p"}-${item.variantId ?? item.sku ?? "v"}-${idx}`} className="p-3.5 bg-zinc-950/40 rounded-xl border border-zinc-800/70 space-y-2.5 hover:border-zinc-750 transition-all">
                           <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3">
                             <div className="flex items-center gap-3">
                               {/* Product Thumbnail inside cart list */}
@@ -3028,8 +3032,9 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                 
                 return (
                   <div className="p-5 bg-indigo-500/5 backdrop-blur-md border border-indigo-500/15 rounded-xl space-y-3">
-                    <p className="text-[10.5px] font-black uppercase tracking-wider text-indigo-400">
-                      Simulación de Distribución de Comisión para esta Operación {isMLCanal && "(Incluye Cupón, Cargos ML y Mercado Envíos)"}
+                    <p className="text-[10.5px] font-black uppercase tracking-wider text-indigo-400 flex flex-wrap items-center gap-1">
+                      <span>Simulación de Distribución de Comisión para esta Operación</span>
+                      {isMLCanal && <span>(Incluye Cupón, Cargos ML y Mercado Envíos)</span>}
                     </p>
                     <div className={`grid grid-cols-2 ${isMLCanal ? "md:grid-cols-7" : "md:grid-cols-5"} gap-3.5 pt-1 font-mono`}>
                       <div>
@@ -3076,7 +3081,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                             $ {formatUYU(totalACobrarML)} UYU
                           </span>
                           <span className="text-[8px] text-amber-400/80 font-sans font-bold">
-                            Venta - Cargos - M. Envíos{Number(newSaleShippingCost || 0) > 0 ? " + Envío" : ""}
+                            <span>Venta - Cargos - M. Envíos</span>
+                            {Number(newSaleShippingCost || 0) > 0 && <span> + Envío</span>}
                           </span>
                         </div>
                       )}
@@ -3146,10 +3152,10 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                   {isSubmittingNewSale ? (
                     <span>{editingOrderId ? "Guardando cambios..." : "Procesando venta..."}</span>
                   ) : (
-                    <>
+                    <span className="inline-flex items-center gap-1.5">
                       <ArrowRight className="h-4 w-4" />
                       <span>{editingOrderId ? "Guardar Cambios" : "Despachar Factura"} ({newSaleItems.reduce((acc, it) => acc + it.quantity, 0)} items)</span>
-                    </>
+                    </span>
                   )}
                 </button>
               </div>
