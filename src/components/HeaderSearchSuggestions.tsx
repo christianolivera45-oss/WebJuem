@@ -1,4 +1,4 @@
-import { Product, ShopState } from "../types";
+import { Product, ShopState, getProductDiscountInfo } from "../types";
 import { optimizeImageUrl } from "../utils/imageOptimizer";
 import { calculateRelevance, normalizeText } from "../utils/searchHelpers";
 
@@ -122,8 +122,25 @@ export default function HeaderSearchSuggestions({
                           {p.category} | {p.stock > 0 ? `${p.stock} dispo` : "Bajo demanda"}
                         </span>
                       </div>
-                      <div className="text-right shrink-0">
-                        <span className="text-[11px] font-black text-[#E6BF76]">${Math.round(p.price)}</span>
+                      <div className="text-right shrink-0 flex flex-col items-end">
+                        {(() => {
+                          const disc = getProductDiscountInfo(p);
+                          return disc.isDiscounted ? (
+                            <>
+                              <div className="flex items-center gap-1">
+                                <span className="text-[9px] text-[#F4EAD7]/55 line-through decoration-[#D4A55A]/80">
+                                  ${Math.round(disc.originalPrice)}
+                                </span>
+                                <span className="text-[8px] font-black bg-[#D4A55A] text-[#050B1A] px-1 py-0.2 rounded">
+                                  -{disc.discountPercent}%
+                                </span>
+                              </div>
+                              <span className="text-[11px] font-black text-[#E6BF76]">${Math.round(p.price)}</span>
+                            </>
+                          ) : (
+                            <span className="text-[11px] font-black text-[#E6BF76]">${Math.round(p.price)}</span>
+                          );
+                        })()}
                       </div>
                     </button>
                   );

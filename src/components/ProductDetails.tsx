@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { createPortal } from "react-dom";
-import { X, ShoppingCart, MessageSquare, ShieldCheck, Truck, RefreshCw, ChevronLeft, ChevronRight, AlertCircle, Share2, Maximize2, Minimize2, ZoomIn, ZoomOut, Scan, Cpu, Wrench, Clock, Calendar, Home, Ruler, Palette, Sun, MapPin, Package, CheckCircle2 } from "lucide-react";
+import { X, ShoppingCart, MessageSquare, ShieldCheck, Truck, RefreshCw, ChevronLeft, ChevronRight, AlertCircle, Share2, Maximize2, Minimize2, ZoomIn, ZoomOut, Scan, Cpu, Wrench, Clock, Calendar, Home, Ruler, Palette, Sun, MapPin, Package, CheckCircle2, Tag } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import {
   Product,
@@ -9,6 +9,7 @@ import {
   isGenericSize,
   isGenericColor,
   getProductAvailableStock,
+  getProductDiscountInfo,
   getVariantAvailableStock,
   isProductInStock,
   getVariantGalleryImages,
@@ -841,7 +842,12 @@ Me gustaría coordinar stock, fabricación y envío.`;
     window.open(whatsAppConsultUrl, "_blank", "referrer");
   };
 
-  const isDiscounted = product.originalPrice && product.originalPrice > dynamicPrice;
+  const {
+    isDiscounted,
+    originalPrice: effectiveOriginalPrice,
+    discountPercent,
+    savingsAmount
+  } = useMemo(() => getProductDiscountInfo(product, dynamicPrice), [product, dynamicPrice]);
 
   const solvedCategory = dbCategories.find(c => String(c.id) === String(product.categoria_id)) || { nombre: product.category, id: product.categoria_id || "todos" };
 
@@ -1117,9 +1123,17 @@ Me gustaría coordinar stock, fabricación y envío.`;
                 />
               )}
 
+              {/* Discount ribbon on main product image */}
+              {isDiscounted && (
+                <div className="absolute top-2.5 right-2.5 sm:top-3 sm:right-3 bg-gradient-to-r from-[#D4A55A] to-[#E6BF76] text-[#050B1A] font-sans text-[10px] sm:text-xs font-black uppercase tracking-wider px-2.5 py-1 sm:px-3 sm:py-1.5 rounded-full shadow-lg z-20 flex items-center gap-1.5 border border-[#F4EAD7]/40 select-none">
+                  <Tag className="w-3 h-3 sm:w-3.5 sm:h-3.5 shrink-0" />
+                  <span>OFERTA -{discountPercent}% OFF</span>
+                </div>
+              )}
+
               {/* Floating expand indicator */}
               {!isEmptyVariantFallback && (
-                <div className="absolute top-2.5 right-2.5 sm:top-3 sm:right-3 bg-black/70 backdrop-blur-md rounded-full p-2 text-white/90 opacity-0 group-hover/main-img:opacity-100 transition-all duration-300 z-10 shadow-lg hover:scale-105 hover:bg-black/90 flex items-center gap-1.5 px-2.5">
+                <div className="absolute bottom-2.5 right-2.5 sm:bottom-3 sm:right-3 bg-black/70 backdrop-blur-md rounded-full p-2 text-white/90 opacity-0 group-hover/main-img:opacity-100 transition-all duration-300 z-10 shadow-lg hover:scale-105 hover:bg-black/90 flex items-center gap-1.5 px-2.5">
                   <Maximize2 className="w-3.5 h-3.5 text-[#E6BF76]" />
                   <span className="text-[10px] font-bold text-white hidden sm:inline">Ampliar</span>
                 </div>
@@ -1226,13 +1240,51 @@ Me gustaría coordinar stock, fabricación y envío.`;
               )}
 
               {/* Row with Price, Quantity Selector and "Comprar" Button */}
-              <div className="flex items-center justify-between md:justify-start gap-4 mb-6 pb-3 border-b border-zinc-900/10 dark:border-zinc-800/30">
+              <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4 mb-6 pb-3.5 border-b border-zinc-900/10 dark:border-zinc-800/30">
                 <div className="flex flex-col">
-                  <div className="flex items-baseline gap-1.5">
-                    <span className="text-2xl sm:text-3xl font-extrabold text-[#E6BF76] tracking-tight">
-                      ${Math.round(dynamicPrice)}
-                    </span>
-                  </div>
+                  {isDiscounted ? (
+                    <div className={`rounded-2xl px-3.5 py-2.5 border ${
+                      isThemeDark
+                        ? "bg-gradient-to-r from-[#0B1730] via-[#0B1730]/85 to-[#050B1A] border-[#D4A55A]/45"
+                        : "bg-[#FAF7F2] border-[#D4A55A]/45"
+                    }`}>
+                      <div className="flex items-center gap-2 flex-wrap mb-1">
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#D4A55A] to-[#E6BF76] text-[#050B1A] text-[10px] font-black uppercase tracking-wider shadow-sm">
+                          <Tag className="w-2.5 h-2.5" />
+                          <span>-{discountPercent}% OFF</span>
+                        </span>
+                        {savingsAmount > 0 && (
+                          <span className={`text-[11px] font-extrabold ${isThemeDark ? "text-[#E6BF76]" : "text-[#9A6B16]"}`}>
+                            Ahorrás ${savingsAmount}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-baseline gap-3 flex-wrap">
+                        <div className="flex items-baseline gap-1">
+                          <span className={`text-[10px] font-bold uppercase tracking-wider ${isThemeDark ? "text-[#F4EAD7]/60" : "text-zinc-500"}`}>
+                            Antes
+                          </span>
+                          <span className={`text-sm sm:text-base font-bold line-through decoration-2 decoration-[#D4A55A]/85 ${isThemeDark ? "text-[#F4EAD7]/60" : "text-zinc-500"}`}>
+                            ${Math.round(effectiveOriginalPrice)}
+                          </span>
+                        </div>
+                        <div className="flex items-baseline gap-1.5">
+                          <span className={`text-[10px] font-black uppercase tracking-wider ${isThemeDark ? "text-[#F4EAD7]/90" : "text-zinc-700"}`}>
+                            Ahora
+                          </span>
+                          <span className={`text-2xl sm:text-3xl font-black tracking-tight ${isThemeDark ? "text-[#E6BF76]" : "text-[#9A6B16]"}`}>
+                            ${Math.round(dynamicPrice)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-baseline gap-1.5">
+                      <span className="text-2xl sm:text-3xl font-extrabold text-[#E6BF76] tracking-tight">
+                        ${Math.round(dynamicPrice)}
+                      </span>
+                    </div>
+                  )}
                   {/* Subtle Stock Label */}
                   {(() => {
                     const threshold = typeof settings?.lowStockThreshold === 'number' ? settings.lowStockThreshold : 5;
@@ -2270,10 +2322,20 @@ Me gustaría coordinar stock, fabricación y envío.`;
               />
               <div className="min-w-0">
                 <h4 className="text-[11px] font-bold text-[#F4EAD7] truncate">{product.name}</h4>
-                <div className="flex items-center gap-1.5 mt-0.5">
-                  <span className="text-xs font-semibold text-[#E6BF76]">
+                <div className="flex items-center gap-1.5 mt-0.5 flex-wrap">
+                  {isDiscounted && (
+                    <span className="text-[10px] text-[#F4EAD7]/55 line-through decoration-[#D4A55A]/80">
+                      ${Math.round(effectiveOriginalPrice)}
+                    </span>
+                  )}
+                  <span className="text-xs font-extrabold text-[#E6BF76]">
                     ${Math.round(dynamicPrice)}
                   </span>
+                  {isDiscounted && (
+                    <span className="text-[9px] font-black bg-[#D4A55A] text-[#050B1A] px-1.5 py-0.5 rounded-full">
+                      -{discountPercent}%
+                    </span>
+                  )}
                   {(selectedSize || selectedColor) && (
                     <span className="text-[9px] text-[#D4A55A]/80 font-medium font-sans truncate">
                       ({[selectedSize, selectedColor].filter(Boolean).join(" / ")})

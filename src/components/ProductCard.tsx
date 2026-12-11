@@ -3,6 +3,7 @@ import {
   Product,
   SiteSettings,
   getProductAvailableStock,
+  getProductDiscountInfo,
   isGenericSize,
   isGenericColor,
   getProductCardRotationImages
@@ -42,11 +43,6 @@ Precio: $${Math.round(product.price)}
 ¡Muchas gracias!`;
     return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`;
   }, [product, settings?.whatsappNumber]);
-
-  const isDiscounted = product.originalPrice && product.originalPrice > product.price;
-  const discountPercent = isDiscounted
-    ? Math.round(((product.originalPrice! - product.price) / product.originalPrice!) * 100)
-    : 0;
 
   const lowStockThreshold = typeof settings?.lowStockThreshold === 'number' ? settings.lowStockThreshold : 5;
   const availableStock = useMemo(() => getProductAvailableStock(product), [product]);
@@ -90,6 +86,16 @@ Precio: $${Math.round(product.price)}
 
     return { price, imageUrl };
   }, [product]);
+
+  const {
+    isDiscounted,
+    originalPrice: effectiveOriginalPrice,
+    discountPercent,
+    savingsAmount
+  } = useMemo(
+    () => getProductDiscountInfo(product, cheapestOption.price),
+    [product, cheapestOption.price]
+  );
 
   const variantsStr = useMemo(() => {
     return (product.variants || [])
@@ -180,8 +186,12 @@ Precio: $${Math.round(product.price)}
           : "flex-col h-full"
       } rounded-2xl overflow-hidden ${
         isNavidad
-          ? "bg-[#FFFFFF] border border-[#E9D5A6]/45 hover:border-[#D4AF70] shadow-[0_4px_20px_rgba(40,87,68,0.06),0_1px_3px_rgba(0,0,0,0.04)] hover:shadow-[0_8px_30px_rgba(212,175,112,0.18)]"
-          : "bg-[#0B1730] border border-[#D4A55A]/15 hover:border-[#D4A55A]/40 hover:shadow-2xl hover:shadow-[#D4A55A]/5"
+          ? isDiscounted
+            ? "bg-[#FFFFFF] border-2 border-[#D4AF70] hover:border-[#285744] shadow-[0_6px_24px_rgba(212,175,112,0.22)]"
+            : "bg-[#FFFFFF] border border-[#E9D5A6]/45 hover:border-[#D4AF70] shadow-[0_4px_20px_rgba(40,87,68,0.06),0_1px_3px_rgba(0,0,0,0.04)] hover:shadow-[0_8px_30px_rgba(212,175,112,0.18)]"
+          : isDiscounted
+            ? "bg-[#0B1730] border border-[#D4A55A]/65 hover:border-[#E6BF76] shadow-xl shadow-[#D4A55A]/15"
+            : "bg-[#0B1730] border border-[#D4A55A]/15 hover:border-[#D4A55A]/40 hover:shadow-2xl hover:shadow-[#D4A55A]/5"
       } transition-all duration-300`}
     >
       {/* Aspect Ratio container for Portrait Product Image - Larger visual presence */}
@@ -235,9 +245,13 @@ Precio: $${Math.round(product.price)}
 
         {/* Promo Badge */}
         {isDiscounted && (
-          <div className={`absolute top-2 left-2 ${isNavidad ? "bg-[#9E4148]" : "bg-red-500"} text-white font-sans text-[7.5px] sm:text-[10px] font-bold px-1.5 py-0.5 rounded-full shadow-md z-10 flex items-center gap-0.5 sm:gap-1`}>
-            <Tag className="h-2 w-2 sm:h-3 sm:w-3" />
-            <span>-{discountPercent}%</span>
+          <div className={`absolute top-2 left-2 ${
+            isNavidad
+              ? "bg-gradient-to-r from-[#285744] to-[#1E4233] text-[#FAF9F5] border-[#D4AF70]/50"
+              : "bg-gradient-to-r from-[#D4A55A] to-[#E6BF76] text-[#050B1A] border-[#F4EAD7]/40"
+          } font-sans text-[8.5px] sm:text-[10.5px] font-black uppercase tracking-wider px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full shadow-lg z-30 flex items-center gap-1 border`}>
+            <Tag className="h-2.5 w-2.5 sm:h-3 sm:w-3 shrink-0" />
+            <span>OFERTA -{discountPercent}%</span>
           </div>
         )}
 
@@ -300,18 +314,50 @@ Precio: $${Math.round(product.price)}
             </h3>
           </div>
 
-          {/* Pricing info directly below - no description block to assure uniform card columns */}
+          {/* Pricing info directly below - highlight before/after price clearly when discounted */}
           {layoutMode !== "list" && (
-            <div className="flex items-baseline gap-1.5 sm:gap-2 mt-1 sm:mt-2">
-              <span className={`text-xs sm:text-base font-bold ${isNavidad ? "text-[#285744]" : "text-[#E6BF76]"}`}>
-                {getPriceDisplay()}
-              </span>
-              {isDiscounted && (
-                <span className={`text-[9px] sm:text-xs line-through ${isNavidad ? "text-[#55534F]" : "text-slate-400"}`}>
-                  ${Math.round(product.originalPrice!)}
+            isDiscounted ? (
+              <div className={`mt-1.5 sm:mt-2 rounded-xl px-2 py-1.5 sm:px-2.5 sm:py-2 border ${
+                isNavidad
+                  ? "bg-[#FAF9F5] border-[#D4AF70]/60"
+                  : "bg-[#050B1A]/85 border-[#D4A55A]/45"
+              }`}>
+                <div className="flex items-center justify-between gap-1 flex-wrap">
+                  <span className={`text-[9.5px] sm:text-[11px] font-semibold line-through ${
+                    isNavidad ? "text-[#55534F] decoration-[#D4AF70]" : "text-[#F4EAD7]/55 decoration-[#D4A55A]/80"
+                  }`}>
+                    Antes ${Math.round(effectiveOriginalPrice)}
+                  </span>
+                  {savingsAmount > 0 && (
+                    <span className={`text-[8px] sm:text-[9.5px] font-black uppercase tracking-tight px-1.5 py-0.5 rounded border ${
+                      isNavidad
+                        ? "text-[#285744] bg-[#D4AF70]/20 border-[#D4AF70]/40"
+                        : "text-[#E6BF76] bg-[#D4A55A]/15 border-[#D4A55A]/30"
+                    }`}>
+                      Ahorrás ${savingsAmount}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-baseline gap-1.5 mt-0.5">
+                  <span className={`text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wider ${
+                    isNavidad ? "text-[#285744]" : "text-[#F4EAD7]/85"
+                  }`}>
+                    Ahora
+                  </span>
+                  <span className={`text-sm sm:text-lg font-black tracking-tight ${
+                    isNavidad ? "text-[#285744]" : "text-[#E6BF76]"
+                  }`}>
+                    {getPriceDisplay()}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-baseline gap-1.5 sm:gap-2 mt-1 sm:mt-2">
+                <span className={`text-xs sm:text-base font-bold ${isNavidad ? "text-[#285744]" : "text-[#E6BF76]"}`}>
+                  {getPriceDisplay()}
                 </span>
-              )}
-            </div>
+              </div>
+            )
           )}
         </div>
 
@@ -319,16 +365,38 @@ Precio: $${Math.round(product.price)}
         {layoutMode === "list" ? (
           <div className={`flex items-center justify-between gap-1.5 mt-auto pt-1.5 border-t ${isNavidad ? "border-[#E9D5A6]/40" : "border-[#D4A55A]/10"}`}>
             <div className="flex flex-col min-w-0">
-              <div className="flex items-baseline gap-1 sm:gap-1.5">
-                <span className={`text-xs sm:text-base font-black ${isNavidad ? "text-[#285744]" : "text-[#E6BF76]"}`}>
-                  {getPriceDisplay()}
-                </span>
-                {isDiscounted && (
-                  <span className={`text-[8.5px] sm:text-xs line-through whitespace-nowrap ${isNavidad ? "text-[#55534F]" : "text-slate-400"}`}>
-                    ${Math.round(product.originalPrice!)}
+              {isDiscounted ? (
+                <div className="flex flex-col leading-tight">
+                  <div className="flex items-center gap-1">
+                    <span className={`text-[9px] sm:text-[11px] line-through whitespace-nowrap ${
+                      isNavidad ? "text-[#55534F] decoration-[#D4AF70]" : "text-[#F4EAD7]/55 decoration-[#D4A55A]/80"
+                    }`}>
+                      Antes ${Math.round(effectiveOriginalPrice)}
+                    </span>
+                    <span className={`text-[8px] font-black px-1 py-0.2 rounded ${
+                      isNavidad ? "bg-[#285744] text-[#FAF9F5]" : "bg-[#D4A55A] text-[#050B1A]"
+                    }`}>
+                      -{discountPercent}%
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-1">
+                    <span className={`text-[8.5px] sm:text-[10px] font-extrabold uppercase ${
+                      isNavidad ? "text-[#285744]" : "text-[#F4EAD7]/80"
+                    }`}>
+                      Ahora
+                    </span>
+                    <span className={`text-xs sm:text-base font-black ${isNavidad ? "text-[#285744]" : "text-[#E6BF76]"}`}>
+                      {getPriceDisplay()}
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="flex items-baseline gap-1 sm:gap-1.5">
+                  <span className={`text-xs sm:text-base font-black ${isNavidad ? "text-[#285744]" : "text-[#E6BF76]"}`}>
+                    {getPriceDisplay()}
                   </span>
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
              {product.consultOnly ? (

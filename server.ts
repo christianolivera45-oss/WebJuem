@@ -4395,6 +4395,50 @@ async function initPostgresStore(): Promise<ShopState | null> {
       console.error("Error durante migración segura de galerías por variante:", migErr);
     }
 
+    // --- ONE-TIME CLEANUP: REMOVE ALL PRODUCT DISCOUNTS & RESTORE FULL PRICE ---
+    try {
+      const discCleanupCheck = await pool.query("SELECT state FROM shop_state WHERE id = 'clear_all_product_discounts_v1';");
+      if (discCleanupCheck.rows.length === 0) {
+        const clearRes = await pool.query(`
+          UPDATE public.products
+          SET
+            price = CASE
+              WHEN COALESCE(descuento_porcentaje, 0) > 0 AND COALESCE(precio_web, 0) > 0 THEN precio_web
+              WHEN COALESCE(descuento_porcentaje, 0) > 0 AND COALESCE(original_price, 0) > COALESCE(price, 0) THEN original_price
+              ELSE price
+            END,
+            original_price = CASE
+              WHEN COALESCE(descuento_porcentaje, 0) > 0 AND COALESCE(precio_web, 0) > 0 THEN precio_web
+              WHEN COALESCE(descuento_porcentaje, 0) > 0 AND COALESCE(original_price, 0) > COALESCE(price, 0) THEN original_price
+              ELSE price
+            END,
+            comision_mp = CASE
+              WHEN COALESCE(descuento_porcentaje, 0) > 0 THEN ROUND((
+                (CASE
+                  WHEN COALESCE(precio_web, 0) > 0 THEN precio_web
+                  WHEN COALESCE(original_price, 0) > COALESCE(price, 0) THEN original_price
+                  ELSE price
+                END) * 0.12
+              )::numeric, 2)
+              ELSE comision_mp
+            END,
+            descuento_porcentaje = 0,
+            updated_at = NOW()
+          WHERE COALESCE(descuento_porcentaje, 0) > 0
+             OR COALESCE(original_price, 0) > COALESCE(price, 0)
+          RETURNING id, codigo, name, price, original_price, descuento_porcentaje;
+        `);
+        await pool.query(
+          "INSERT INTO shop_state (id, state) VALUES ('clear_all_product_discounts_v1', $1) ON CONFLICT (id) DO UPDATE SET state = EXCLUDED.state;",
+          [JSON.stringify({ clearedAt: new Date().toISOString(), count: clearRes.rowCount || 0, products: clearRes.rows || [] })]
+        );
+        invalidateDbCache();
+        console.log(`🧹 Limpieza única de descuentos completada (${clearRes.rowCount || 0} artículos restaurados a precio completo).`);
+      }
+    } catch (discCleanErr) {
+      console.error("Error durante limpieza de descuentos en productos:", discCleanErr);
+    }
+
     // --- SEED TABLES IF EMPTY (parallel COUNT checks to minimize cold-boot RTTs) ---
     const [
       taskCheck,

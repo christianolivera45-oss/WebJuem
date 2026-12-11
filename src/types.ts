@@ -1033,4 +1033,61 @@ export interface ArticleTraceabilityResponse {
   };
 }
 
+export function getProductDiscountInfo(
+  product: Pick<Product, "price" | "originalPrice" | "descuentoPorcentaje">,
+  overrideCurrentPrice?: number
+): {
+  isDiscounted: boolean;
+  currentPrice: number;
+  originalPrice: number;
+  discountPercent: number;
+  savingsAmount: number;
+} {
+  const currentPrice = Number(overrideCurrentPrice !== undefined ? overrideCurrentPrice : product.price) || 0;
+  const hasExplicitPct = product.descuentoPorcentaje !== undefined && product.descuentoPorcentaje !== null;
+  const rawPct = Number(product.descuentoPorcentaje || 0);
 
+  if (hasExplicitPct && rawPct <= 0) {
+    return {
+      isDiscounted: false,
+      currentPrice,
+      originalPrice: currentPrice,
+      discountPercent: 0,
+      savingsAmount: 0
+    };
+  }
+
+  const rawOriginal = Number(product.originalPrice || 0);
+  let originalPrice = 0;
+  if (rawOriginal > currentPrice) {
+    originalPrice = rawOriginal;
+  } else if (rawPct > 0 && rawPct < 100 && currentPrice > 0 && !(rawOriginal > 0 && currentPrice >= rawOriginal)) {
+    originalPrice = Number((currentPrice / (1 - rawPct / 100)).toFixed(2));
+  }
+
+  const isDiscounted = originalPrice > currentPrice && currentPrice > 0;
+  if (!isDiscounted) {
+    return {
+      isDiscounted: false,
+      currentPrice,
+      originalPrice: currentPrice,
+      discountPercent: 0,
+      savingsAmount: 0
+    };
+  }
+
+  const discountPercent =
+    rawPct > 0 && rawPct < 100 && Math.abs(Number(product.price || 0) - currentPrice) < 1
+      ? Math.round(rawPct)
+      : Math.round(((originalPrice - currentPrice) / originalPrice) * 100);
+
+  const savingsAmount = Math.max(0, Math.round(originalPrice - currentPrice));
+
+  return {
+    isDiscounted: discountPercent > 0 || savingsAmount > 0,
+    currentPrice,
+    originalPrice,
+    discountPercent,
+    savingsAmount
+  };
+}
