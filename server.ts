@@ -11647,7 +11647,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
       }
 
-      const { customerName, customerEmail, customerPhone, shippingCost, mlShippingFee, couponCode, notes, items, paymentMethod, depositoOrigen, canal, bypassStockDeduction, createdAt } = req.body;
+      const { customerName, customerEmail, customerPhone, shippingCost, mlShippingFee, discountAmount, couponCode, notes, items, paymentMethod, depositoOrigen, canal, bypassStockDeduction, createdAt } = req.body;
       
       if (!customerName || !items || items.length === 0) {
         return res.status(400).json({ success: false, message: "Nombre y Artículos del carrito son obligatorios." });
@@ -11797,6 +11797,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         });
       }
 
+      const verifiedShippingCost = Number(shippingCost || 0);
+
       // Check coupon validation server-side
       let serverDiscountAmount = 0;
       let validCouponCodeToSave: string | null = null;
@@ -11815,16 +11817,23 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             if (cType === 'fixed') {
               serverDiscountAmount = Math.min(serverSubtotal, Number(dbCoupon.discount_amount || 0));
             } else if (cType === 'free_shipping') {
-              serverDiscountAmount = Number(shippingCost || 0);
+              serverDiscountAmount = verifiedShippingCost;
             } else {
-              serverDiscountAmount = Math.round((serverSubtotal * Number(dbCoupon.discount_percent || 0)) / 100);
+              serverDiscountAmount = Number(((serverSubtotal * Number(dbCoupon.discount_percent || 0)) / 100).toFixed(2));
             }
             validCouponCodeToSave = dbCoupon.code; // Use matching case-sensitive code from the coupons table
           }
         }
       }
 
-      const verifiedShippingCost = Number(shippingCost || 0);
+      // Allow admin-entered manual / Mercado Libre coupon discounts ("Descuento ofrecido por cupón")
+      const rawAdminDiscount = Number(discountAmount);
+      if (isAdmin && discountAmount !== undefined && Number.isFinite(rawAdminDiscount) && rawAdminDiscount >= 0) {
+        if (rawAdminDiscount > 0 || !validCouponCodeToSave) {
+          serverDiscountAmount = Number(Math.min(serverSubtotal, rawAdminDiscount).toFixed(2));
+        }
+      }
+
       const rawMlShippingFee = Number(mlShippingFee);
       const verifiedMlShippingFee = (isAdmin && isMLChannel && Number.isFinite(rawMlShippingFee) && rawMlShippingFee > 0)
         ? Number(rawMlShippingFee.toFixed(2))
@@ -12053,7 +12062,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
       }
 
-      res.status(201).json({ success: true, orderId });
+      res.status(201).json({ success: true, orderId, subtotal: serverSubtotal, discountAmount: serverDiscountAmount, total: serverTotal });
     } catch (err: any) {
       console.error("Error creating order:", err);
       res.status(500).json({ success: false, message: "Error interno del servidor al crear el pedido.", error: err.message });
@@ -12074,6 +12083,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       customerPhone, 
       shippingCost, 
       mlShippingFee,
+      discountAmount,
       couponCode, 
       notes, 
       items, 
@@ -12190,6 +12200,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       });
     }
 
+    const verifiedShippingCost = Number(shippingCost || 0);
     let serverDiscountAmount = 0;
     let validCouponCodeToSave: string | null = null;
     if (couponCode) {
@@ -12203,13 +12214,26 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                                dbCoupon.uses_count !== undefined && dbCoupon.uses_count !== null && 
                                dbCoupon.uses_count >= dbCoupon.max_uses;
         if (!isExpiredDate && !isExceededUses) {
-          serverDiscountAmount = Math.round((serverSubtotal * Number(dbCoupon.discount_percent)) / 100);
+          const cType = dbCoupon.discount_type || 'percentage';
+          if (cType === 'fixed') {
+            serverDiscountAmount = Math.min(serverSubtotal, Number(dbCoupon.discount_amount || 0));
+          } else if (cType === 'free_shipping') {
+            serverDiscountAmount = verifiedShippingCost;
+          } else {
+            serverDiscountAmount = Number(((serverSubtotal * Number(dbCoupon.discount_percent || 0)) / 100).toFixed(2));
+          }
           validCouponCodeToSave = dbCoupon.code;
         }
       }
     }
 
-    const verifiedShippingCost = Number(shippingCost || 0);
+    const rawAdminDiscount = Number(discountAmount);
+    if (discountAmount !== undefined && Number.isFinite(rawAdminDiscount) && rawAdminDiscount >= 0) {
+      if (rawAdminDiscount > 0 || !validCouponCodeToSave) {
+        serverDiscountAmount = Number(Math.min(serverSubtotal, rawAdminDiscount).toFixed(2));
+      }
+    }
+
     const rawMlShippingFee = Number(mlShippingFee);
     const verifiedMlShippingFee = (isMLChannel && Number.isFinite(rawMlShippingFee) && rawMlShippingFee > 0)
       ? Number(rawMlShippingFee.toFixed(2))
@@ -12369,7 +12393,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
       }
 
-      res.json({ success: true, message: "Pedido actualizado correctamente.", state: currentStoreState });
+      res.json({ success: true, message: "Pedido actualizado correctamente.", subtotal: serverSubtotal, discountAmount: serverDiscountAmount, total: serverTotal, state: currentStoreState });
     } catch (err: any) {
       console.error("Error updating order:", err);
       res.status(500).json({ success: false, message: "Error interno del servidor al actualizar el pedido.", error: err.message });

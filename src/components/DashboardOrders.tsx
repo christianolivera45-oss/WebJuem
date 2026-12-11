@@ -102,6 +102,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
   const [newSaleShippingStatus, setNewSaleShippingStatus] = useState<string>("Pendiente");
   const [newSaleShippingCost, setNewSaleShippingCost] = useState<number>(0);
   const [newSaleMlShippingFee, setNewSaleMlShippingFee] = useState<string | number>(0);
+  const [newSaleDiscountAmount, setNewSaleDiscountAmount] = useState<string | number>(0);
   const [newSaleCouponCode, setNewSaleCouponCode] = useState("");
   const [newSaleNotes, setNewSaleNotes] = useState("");
   const [newSaleDeposito, setNewSaleDeposito] = useState<"Pinamar" | "Montevideo">("Pinamar");
@@ -507,6 +508,32 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     setSearchResults(matches.slice(0, 12)); // Max 12 suggestions
   };
 
+  const parseDecimalInput = (val: string | number | undefined): number => {
+    if (val === undefined || val === null || val === "") return 0;
+    const num = Number(String(val).replace(",", "."));
+    return Number.isFinite(num) ? Math.max(0, num) : 0;
+  };
+
+  // Recalculate % ML commissions against net price after order-level coupon discount
+  const applyCouponDiscountToItems = (itemsList: any[], discountRaw: string | number, isML: boolean) => {
+    if (!isML) return itemsList;
+    const grossSubtotal = itemsList.reduce((acc, it) => acc + (Number(it.totalPrice) || 0), 0);
+    const cleanDiscount = Math.min(grossSubtotal, parseDecimalInput(discountRaw));
+    const netFactor = grossSubtotal > 0 ? Math.max(0, (grossSubtotal - cleanDiscount) / grossSubtotal) : 1;
+    return itemsList.map((it) => {
+      const pctRate = Number(it.comisionMLPorcentaje || 0);
+      if (pctRate > 0) {
+        const effectiveUnitPrice = (Number(it.unitPrice) || 0) * netFactor;
+        const fixedFee = it.costoFijoML !== undefined && it.costoFijoML !== "" ? Number(it.costoFijoML) : 15;
+        return {
+          ...it,
+          comisionML: calculateMlCommission(effectiveUnitPrice, pctRate, fixedFee)
+        };
+      }
+      return it;
+    });
+  };
+
   // Add suggestion to transaction cart
   const handleAddProductToSale = (item: any) => {
     const isML = isMercadoLibreChannel(newSaleCanal);
@@ -531,34 +558,40 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
     if (isAlreadyAdded) {
       // Just increment quantity of existing item
-      setNewSaleItems(prev => prev.map(i => {
-        if (i.productId === item.product.id && (!item.variant || i.variantId === item.variant.id)) {
-          const newQty = i.quantity + 1;
-          const numPrice = Number(i.unitPrice) || 0;
-          return { ...i, quantity: newQty, totalPrice: Number((newQty * numPrice).toFixed(2)) };
-        }
-        return i;
-      }));
+      setNewSaleItems(prev => {
+        const next = prev.map(i => {
+          if (i.productId === item.product.id && (!item.variant || i.variantId === item.variant.id)) {
+            const newQty = i.quantity + 1;
+            const numPrice = Number(i.unitPrice) || 0;
+            return { ...i, quantity: newQty, totalPrice: Number((newQty * numPrice).toFixed(2)) };
+          }
+          return i;
+        });
+        return applyCouponDiscountToItems(next, newSaleDiscountAmount, isML);
+      });
     } else {
-      setNewSaleItems(prev => [
-        ...prev,
-        {
-          productId: item.product.id,
-          variantId: item.variant?.id || undefined,
-          productName: item.product.name,
-          sku: item.sku || undefined,
-          sizeSelected: item.variant?.size || undefined,
-          colorSelected: item.variant?.color || undefined,
-          unitPrice: initialPrice,
-          costPrice: resolvedUnitCost, // kept for preview calculation
-          comisionML: initialComisionML,
-          comisionMLPorcentaje: ratePct && Number(ratePct) > 0 ? ratePct : "",
-          costoFijoML: fixedFee,
-          promoDiscountPct: "",
-          quantity: 1,
-          totalPrice: initialPrice
-        }
-      ]);
+      setNewSaleItems(prev => {
+        const next = [
+          ...prev,
+          {
+            productId: item.product.id,
+            variantId: item.variant?.id || undefined,
+            productName: item.product.name,
+            sku: item.sku || undefined,
+            sizeSelected: item.variant?.size || undefined,
+            colorSelected: item.variant?.color || undefined,
+            unitPrice: initialPrice,
+            costPrice: resolvedUnitCost, // kept for preview calculation
+            comisionML: initialComisionML,
+            comisionMLPorcentaje: ratePct && Number(ratePct) > 0 ? ratePct : "",
+            costoFijoML: fixedFee,
+            promoDiscountPct: "",
+            quantity: 1,
+            totalPrice: initialPrice
+          }
+        ];
+        return applyCouponDiscountToItems(next, newSaleDiscountAmount, isML);
+      });
     }
 
     setProductSearchQuery("");
@@ -568,7 +601,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
   // Remove item from transaction cart
   const handleRemoveItemFromSale = (index: number) => {
-    setNewSaleItems(prev => prev.filter((_, idx) => idx !== index));
+    const isML = isMercadoLibreChannel(newSaleCanal);
+    setNewSaleItems(prev => applyCouponDiscountToItems(prev.filter((_, idx) => idx !== index), newSaleDiscountAmount, isML));
   };
 
   // Update item price, quantity, promo discount, or ML commission in transaction cart
@@ -577,83 +611,75 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     field: "quantity" | "unitPrice" | "comisionML" | "comisionMLPorcentaje" | "costoFijoML" | "promoDiscountPct",
     value: string | number
   ) => {
-    const isMLCanal = newSaleCanal && newSaleCanal.toLowerCase() === "mercado libre";
-    setNewSaleItems(prev => prev.map((item, idx) => {
-      if (idx !== index) return item;
+    const isMLCanal = isMercadoLibreChannel(newSaleCanal);
+    setNewSaleItems(prev => {
+      let shouldRecalcForCoupon = false;
+      const mapped = prev.map((item, idx) => {
+        if (idx !== index) return item;
 
-      const updatedItem: any = { ...item };
+        const updatedItem: any = { ...item };
 
-      if (field === "quantity") {
-        const qtyVal = Math.max(0, parseInt(value as string) || 0);
-        updatedItem.quantity = qtyVal;
-        const numPrice = Number(updatedItem.unitPrice) || 0;
-        updatedItem.totalPrice = Number((qtyVal * numPrice).toFixed(2));
-        return updatedItem;
-      }
+        if (field === "quantity") {
+          const qtyVal = Math.max(0, parseInt(value as string) || 0);
+          updatedItem.quantity = qtyVal;
+          const numPrice = Number(updatedItem.unitPrice) || 0;
+          updatedItem.totalPrice = Number((qtyVal * numPrice).toFixed(2));
+          shouldRecalcForCoupon = true;
+          return updatedItem;
+        }
 
-      if (field === "promoDiscountPct") {
-        updatedItem.promoDiscountPct = value;
-        const pctNum = Number(value);
-        if (value !== "" && Number.isFinite(pctNum) && pctNum >= 0 && pctNum <= 100) {
-          const matchedProd = productsList.find(p => String(p.id) === String(item.productId));
-          const listBase = isMLCanal
-            ? Number(matchedProd?.precioVentaML || matchedProd?.precioWeb || matchedProd?.price || item.unitPrice || 0)
-            : Number(matchedProd?.precioWeb || matchedProd?.price || item.unitPrice || 0);
-          if (listBase > 0) {
-            const newPrice = Number((listBase * (1 - pctNum / 100)).toFixed(2));
-            updatedItem.unitPrice = newPrice;
-            updatedItem.totalPrice = Number((updatedItem.quantity * newPrice).toFixed(2));
-            const pctRate = Number(updatedItem.comisionMLPorcentaje || 0);
-            if (isMLCanal && pctRate > 0) {
-              updatedItem.comisionML = calculateMlCommission(newPrice, pctRate, Number(updatedItem.costoFijoML ?? 15));
+        if (field === "promoDiscountPct") {
+          updatedItem.promoDiscountPct = value;
+          const pctNum = Number(value);
+          if (value !== "" && Number.isFinite(pctNum) && pctNum >= 0 && pctNum <= 100) {
+            const matchedProd = productsList.find(p => String(p.id) === String(item.productId));
+            const listBase = isMLCanal
+              ? Number(matchedProd?.precioVentaML || matchedProd?.precioWeb || matchedProd?.price || item.unitPrice || 0)
+              : Number(matchedProd?.precioWeb || matchedProd?.price || item.unitPrice || 0);
+            if (listBase > 0) {
+              const newPrice = Number((listBase * (1 - pctNum / 100)).toFixed(2));
+              updatedItem.unitPrice = newPrice;
+              updatedItem.totalPrice = Number((updatedItem.quantity * newPrice).toFixed(2));
+              shouldRecalcForCoupon = true;
             }
           }
+          return updatedItem;
         }
-        return updatedItem;
-      }
 
-      if (field === "unitPrice") {
-        updatedItem.unitPrice = value;
-        updatedItem.promoDiscountPct = "";
-        const numPrice = Number(value) || 0;
-        updatedItem.totalPrice = Number((updatedItem.quantity * numPrice).toFixed(2));
-        const pctRate = Number(updatedItem.comisionMLPorcentaje || 0);
-        if (isMLCanal && pctRate > 0) {
-          updatedItem.comisionML = calculateMlCommission(numPrice, pctRate, Number(updatedItem.costoFijoML ?? 15));
+        if (field === "unitPrice") {
+          updatedItem.unitPrice = value;
+          updatedItem.promoDiscountPct = "";
+          const numPrice = Number(value) || 0;
+          updatedItem.totalPrice = Number((updatedItem.quantity * numPrice).toFixed(2));
+          shouldRecalcForCoupon = true;
+          return updatedItem;
         }
-        return updatedItem;
-      }
 
-      if (field === "comisionMLPorcentaje") {
-        updatedItem.comisionMLPorcentaje = value;
-        const pctRate = Number(value);
-        if (value !== "" && Number.isFinite(pctRate) && pctRate > 0) {
-          updatedItem.comisionML = calculateMlCommission(
-            Number(updatedItem.unitPrice) || 0,
-            pctRate,
-            Number(updatedItem.costoFijoML ?? 15)
-          );
+        if (field === "comisionMLPorcentaje") {
+          updatedItem.comisionMLPorcentaje = value;
+          if (value !== "" && Number(value) > 0) {
+            shouldRecalcForCoupon = true;
+          }
+          return updatedItem;
         }
-        return updatedItem;
-      }
 
-      if (field === "costoFijoML") {
-        updatedItem.costoFijoML = value;
-        const pctRate = Number(updatedItem.comisionMLPorcentaje || 0);
-        if (pctRate > 0) {
-          updatedItem.comisionML = calculateMlCommission(
-            Number(updatedItem.unitPrice) || 0,
-            pctRate,
-            Number(value) || 0
-          );
+        if (field === "costoFijoML") {
+          updatedItem.costoFijoML = value;
+          if (Number(updatedItem.comisionMLPorcentaje || 0) > 0) {
+            shouldRecalcForCoupon = true;
+          }
+          return updatedItem;
         }
-        return updatedItem;
-      }
 
-      // Direct override on comisionML
-      updatedItem.comisionML = value;
-      return updatedItem;
-    }));
+        // Direct override on comisionML
+        updatedItem.comisionML = value;
+        return updatedItem;
+      });
+
+      return shouldRecalcForCoupon
+        ? applyCouponDiscountToItems(mapped, newSaleDiscountAmount, isMLCanal)
+        : mapped;
+    });
   };
 
   // Set up modal state to edit an existing order
@@ -670,6 +696,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
     setNewSaleShippingCost(order.shippingCost || 0);
     setNewSaleMlShippingFee(order.mlShippingFee || 0);
+    setNewSaleDiscountAmount(order.discountAmount || 0);
     setNewSaleCouponCode(order.couponCode || "");
     setNewSaleNotes(order.notes || "");
     setNewSaleDeposito(order.depositoOrigen || "Pinamar");
@@ -726,8 +753,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
     const activeToken = authToken || localStorage.getItem("apex_admin_token") || "admin-token-preview";
     const subtotal = Number(newSaleItems.reduce((acc, it) => acc + (Number(it.totalPrice) || 0), 0).toFixed(2));
-    // Discount amount calculation helper
-    const discountAmount = 0; // standard manual cart discount is 0 unless coupon applied
+    const discountAmount = Number(Math.min(subtotal, parseDecimalInput(newSaleDiscountAmount)).toFixed(2));
 
     const finalCreatedAt = newSaleDate ? new Date(newSaleDate + "T12:00:00").toISOString() : new Date().toISOString();
     const sanitizedMlShippingFee = isMercadoLibreChannel(newSaleCanal)
@@ -740,6 +766,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
       customerPhone: newSaleCustomerPhone.trim() || undefined,
       shippingCost: Number(newSaleShippingCost) || 0,
       mlShippingFee: sanitizedMlShippingFee,
+      discountAmount,
       couponCode: newSaleCouponCode ? newSaleCouponCode.trim() : undefined,
       notes: newSaleNotes,
       paymentMethod: "Venta Directa",
@@ -786,17 +813,23 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
         const orderId = isEdit ? editingOrderId! : data.orderId;
         const orderNumber = orderId ? orderId.substring(0, 6).toUpperCase() : "MANUAL";
 
+        const resolvedDiscountAmount = data.discountAmount !== undefined ? Number(data.discountAmount) : discountAmount;
+        const resolvedSubtotal = data.subtotal !== undefined ? Number(data.subtotal) : subtotal;
+        const resolvedTotal = data.total !== undefined
+          ? Number(data.total)
+          : Number(Math.max(0, resolvedSubtotal - resolvedDiscountAmount + Number(payload.shippingCost)).toFixed(2));
+
         if (isEdit) {
           const updatedOrder: Order = {
             id: editingOrderId!,
             customerName: payload.customerName,
             customerEmail: payload.customerEmail,
             customerPhone: payload.customerPhone || undefined,
-            subtotal: subtotal,
-            discountAmount: discountAmount,
+            subtotal: resolvedSubtotal,
+            discountAmount: resolvedDiscountAmount,
             shippingCost: Number(payload.shippingCost),
             mlShippingFee: sanitizedMlShippingFee,
-            total: subtotal + Number(payload.shippingCost),
+            total: resolvedTotal,
             couponCode: payload.couponCode,
             status: payload.status,
             notes: payload.notes || undefined,
@@ -835,11 +868,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
             customerName: payload.customerName,
             customerEmail: payload.customerEmail,
             customerPhone: payload.customerPhone || undefined,
-            subtotal: subtotal,
-            discountAmount: discountAmount,
+            subtotal: resolvedSubtotal,
+            discountAmount: resolvedDiscountAmount,
             shippingCost: Number(payload.shippingCost),
             mlShippingFee: sanitizedMlShippingFee,
-            total: subtotal + Number(payload.shippingCost),
+            total: resolvedTotal,
             couponCode: payload.couponCode,
             status: payload.status,
             notes: payload.notes || undefined,
@@ -882,6 +915,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
         setNewSaleNotes("");
         setNewSaleShippingCost(0);
         setNewSaleMlShippingFee(0);
+        setNewSaleDiscountAmount(0);
         setNewSaleCouponCode("");
         setNewSaleBypassStockDeduction(false);
         const todayStr = (() => {
@@ -1362,6 +1396,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
             setNewSaleShippingStatus("Pendiente");
             setNewSaleShippingCost(0);
             setNewSaleMlShippingFee(0);
+            setNewSaleDiscountAmount(0);
             setNewSaleCouponCode("");
             setNewSaleNotes("");
             setNewSaleDeposito("Pinamar");
@@ -1610,6 +1645,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                         {/* P. VENTA */}
                         <td className="p-4 text-right font-mono text-xs font-black text-zinc-100">
                           <div>$ {formatUYU(totalPriceProducts)}</div>
+                          {(order.discountAmount || 0) > 0 && (
+                            <span className="block text-[9px] text-rose-400 font-bold mt-0.5">
+                              (-$ {formatUYU(order.discountAmount)} cupón)
+                            </span>
+                          )}
                           {isML && mlNetTotal !== null && (
                             <div 
                               className="mt-1 flex items-center justify-end gap-1"
@@ -1855,6 +1895,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                       <div className="p-2.5 bg-zinc-950/60 rounded-xl border border-zinc-800">
                                         <span className="block text-[9.5px] font-sans font-bold text-zinc-400 uppercase">1. Precio del Producto</span>
                                         <span className="text-sm font-black text-white">$ {formatUYU(totalPriceProducts)}</span>
+                                        {(order.discountAmount || 0) > 0 && (
+                                          <span className="block text-[9px] text-zinc-400 font-bold mt-0.5">
+                                            Lista: ${formatUYU(order.subtotal)} · Cupón: <span className="text-rose-400">-${formatUYU(order.discountAmount)}</span>
+                                          </span>
+                                        )}
                                       </div>
                                       <div className="p-2.5 bg-zinc-950/60 rounded-xl border border-amber-500/20">
                                         <span className="block text-[9.5px] font-sans font-bold text-amber-400 uppercase">2. Cargos por Venta</span>
@@ -2656,60 +2701,6 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                     />
                   </div>
 
-                  {/* SECCIÓN DE ENVÍOS - COORDENADAS COMPLETAS */}
-                  <div className="md:col-span-3 p-4 bg-zinc-900/30 border border-zinc-800/80 rounded-xl space-y-3 shadow-inner">
-                    <p className="text-[10px] font-black uppercase tracking-wider text-indigo-400 flex items-center gap-1.5 border-b border-zinc-800/40 pb-1.5">
-                      <Truck className="h-3.5 w-3.5 text-indigo-400 animate-pulse" />
-                      <span>Planificación y Logística de Envío</span>
-                    </p>
-                    
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
-                      {/* Dirección de Entrega */}
-                      <div className="space-y-1 md:col-span-3">
-                        <span className="text-[10px] font-black text-zinc-400 uppercase tracking-wider">Dirección de Entrega (Opcional)</span>
-                        <input
-                          type="text"
-                          value={newSaleCustomerAddress}
-                          placeholder="Luis Batlle Berres 4284, Montevideo (Se registrará en Envíos si se completa)"
-                          onChange={(e) => setNewSaleCustomerAddress(e.target.value)}
-                          className="w-full px-3.5 py-2.5 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-white placeholder-zinc-600 outline-none shadow-inner"
-                        />
-                      </div>
-
-                      {/* Horario Coordinado de Delivery */}
-                      <div className="space-y-1 md:col-span-2">
-                        <span className="text-[10px] font-black text-zinc-400 uppercase tracking-wider">Horario de Entrega / Delivery</span>
-                        <input
-                          type="text"
-                          value={newSaleDeliveryHours}
-                          placeholder="e.g. Después de las 17:00 hs o Coordinar por WhatsApp"
-                          onChange={(e) => setNewSaleDeliveryHours(e.target.value)}
-                          className="w-full px-3.5 py-2.5 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-white placeholder-zinc-600 outline-none shadow-inner"
-                        />
-                      </div>
-
-                      {/* Estado del Reparto */}
-                      <div className="space-y-1">
-                        <span className="text-[10px] font-black text-zinc-400 uppercase tracking-wider">Estado del Reparto</span>
-                        <select
-                          value={newSaleShippingStatus}
-                          onChange={(e) => setNewSaleShippingStatus(e.target.value)}
-                          className="w-full px-3.5 py-2.5 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-zinc-200 outline-none cursor-pointer shadow-sm"
-                          style={{ color: "inherit", backgroundColor: "inherit" }}
-                        >
-                          <option value="Pendiente" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>Pendiente</option>
-                          <option value="En Viaje" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>En Viaje</option>
-                          <option value="Entregado" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>Entregado</option>
-                          <option value="Cancelado" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>Cancelado</option>
-                        </select>
-                      </div>
-                    </div>
-                    
-                    <p className="text-[9px] text-zinc-500 font-semibold leading-relaxed">
-                      * Al ingresar una dirección de entrega, se creará o actualizará automáticamente una ficha correspondiente en <strong>Planificación de Envíos</strong> con todos los campos especificados aquí.
-                    </p>
-                  </div>
-
                   {/* Deposito origen (Sucursal/Origen) */}
                   <div className="space-y-1">
                     <span className="text-[10px] font-black text-zinc-500 uppercase tracking-wider">Depósito de Origen</span>
@@ -2734,43 +2725,46 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                         setNewSaleCanal(nextCanal);
                         
                         // Automatically update prices of existing items in the sale transaction based on the new canal
-                        const isML = nextCanal && nextCanal.toLowerCase() === "mercado libre";
-                        setNewSaleItems(prev => prev.map(item => {
-                          const prod = productsList.find(p => String(p.id) === String(item.productId));
-                          if (!prod) return item;
-                          
-                          let updatedPrice = item.unitPrice;
-                          let updatedComML = item.comisionML;
-                          const ratePct = prod.comisionMLPorcentaje;
-                          const fixedFee = prod.costoFijoML !== undefined && prod.costoFijoML !== null ? Number(prod.costoFijoML) : 15;
-                          if (isML) {
-                            if (prod.precioVentaML && prod.precioVentaML > 0) {
-                              updatedPrice = prod.precioVentaML;
-                            }
-                            updatedComML = (ratePct && Number(ratePct) > 0)
-                              ? calculateMlCommission(Number(updatedPrice) || 0, Number(ratePct), fixedFee)
-                              : (item.comisionML !== undefined && Number(item.comisionML) > 0 ? item.comisionML : (prod.comisionML || 0));
-                          } else {
-                            // Restore to web price or variant override price
-                            let basePrice = prod.precioWeb || prod.price || 0;
-                            if (item.variantId) {
-                              const variant = prod.variants?.find(v => v.id === item.variantId);
-                              if (variant && variant.price !== undefined) {
-                                basePrice = variant.price;
+                        const isML = isMercadoLibreChannel(nextCanal);
+                        setNewSaleItems(prev => {
+                          const mapped = prev.map(item => {
+                            const prod = productsList.find(p => String(p.id) === String(item.productId));
+                            if (!prod) return item;
+                            
+                            let updatedPrice = item.unitPrice;
+                            let updatedComML = item.comisionML;
+                            const ratePct = prod.comisionMLPorcentaje;
+                            const fixedFee = prod.costoFijoML !== undefined && prod.costoFijoML !== null ? Number(prod.costoFijoML) : 15;
+                            if (isML) {
+                              if (prod.precioVentaML && prod.precioVentaML > 0) {
+                                updatedPrice = prod.precioVentaML;
                               }
+                              updatedComML = (ratePct && Number(ratePct) > 0)
+                                ? calculateMlCommission(Number(updatedPrice) || 0, Number(ratePct), fixedFee)
+                                : (item.comisionML !== undefined && Number(item.comisionML) > 0 ? item.comisionML : (prod.comisionML || 0));
+                            } else {
+                              // Restore to web price or variant override price
+                              let basePrice = prod.precioWeb || prod.price || 0;
+                              if (item.variantId) {
+                                const variant = prod.variants?.find(v => v.id === item.variantId);
+                                if (variant && variant.price !== undefined) {
+                                  basePrice = variant.price;
+                                }
+                              }
+                              updatedPrice = basePrice;
                             }
-                            updatedPrice = basePrice;
-                          }
-                          
-                          return {
-                            ...item,
-                            unitPrice: updatedPrice,
-                            comisionML: updatedComML,
-                            comisionMLPorcentaje: ratePct && Number(ratePct) > 0 ? ratePct : (item.comisionMLPorcentaje ?? ""),
-                            costoFijoML: fixedFee,
-                            totalPrice: Number((item.quantity * (Number(updatedPrice) || 0)).toFixed(2))
-                          };
-                        }));
+                            
+                            return {
+                              ...item,
+                              unitPrice: updatedPrice,
+                              comisionML: updatedComML,
+                              comisionMLPorcentaje: ratePct && Number(ratePct) > 0 ? ratePct : (item.comisionMLPorcentaje ?? ""),
+                              costoFijoML: fixedFee,
+                              totalPrice: Number((item.quantity * (Number(updatedPrice) || 0)).toFixed(2))
+                            };
+                          });
+                          return applyCouponDiscountToItems(mapped, newSaleDiscountAmount, isML);
+                        });
                       }}
                       className="w-full px-3.5 py-2.5 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-zinc-200 outline-none cursor-pointer shadow-sm"
                       style={{ color: "inherit", backgroundColor: "inherit" }}
@@ -2793,10 +2787,57 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                     />
                   </div>
 
-                  {/* Mercado Envíos Seller Shipping Charge (a tu cargo) */}
-                  {isMercadoLibreChannel(newSaleCanal) && (
-                    <div className="space-y-1 md:col-span-3 p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  {/* Mercado Libre Coupon & Seller Shipping Charge (a tu cargo) */}
+                  {isMercadoLibreChannel(newSaleCanal) ? (
+                    <div className="md:col-span-3 grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {/* Descuento ofrecido por cupón (Mercado Libre) */}
+                      <div className="p-3.5 bg-rose-500/10 border border-rose-500/30 rounded-xl flex flex-col justify-between gap-2">
+                        <div>
+                          <span className="text-[10.5px] font-black text-rose-300 uppercase tracking-wider block">
+                            Descuento ofrecido por cupón (Mercado Libre)
+                          </span>
+                          <span className="text-[10px] text-zinc-400 font-semibold">
+                            Descuento por cupón aplicado al producto (ej: -$ 31,44). Resta del precio y recalcula el % de cargo ML sobre el neto.
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          {(() => {
+                            const grossSub = newSaleItems.reduce((acc, it) => acc + (Number(it.totalPrice) || 0), 0);
+                            const discNum = Math.min(grossSub, parseDecimalInput(newSaleDiscountAmount));
+                            const netProd = Math.max(0, grossSub - discNum);
+                            const pctOff = grossSub > 0 && discNum > 0 ? ((discNum / grossSub) * 100) : 0;
+                            return (
+                              <span className="text-[10px] font-mono font-bold text-zinc-300">
+                                {grossSub > 0
+                                  ? `Neto prod: $${formatUYU(netProd)}${pctOff > 0 ? ` (-${pctOff.toFixed(1)}%)` : ""}`
+                                  : "Agrega artículos"}
+                              </span>
+                            );
+                          })()}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-xs font-mono font-black text-rose-400">-$</span>
+                            <input
+                              type="text"
+                              placeholder="0.00"
+                              value={newSaleDiscountAmount}
+                              onFocus={(e) => e.currentTarget.select()}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (val === "" || /^[0-9]+([.,][0-9]*)?$/.test(val)) {
+                                  const normalized = val.replace(",", ".");
+                                  setNewSaleDiscountAmount(normalized);
+                                  setNewSaleItems((prev) => applyCouponDiscountToItems(prev, normalized, true));
+                                }
+                              }}
+                              className="w-28 px-3 py-2 bg-zinc-950 border border-rose-500/40 focus:border-rose-400 rounded-xl text-xs font-black font-mono text-right text-rose-300 outline-none shadow-inner"
+                            />
+                            <span className="text-[10px] font-mono font-bold text-zinc-400">UYU</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Cargo por Mercado Envíos (a tu cargo) */}
+                      <div className="p-3.5 bg-amber-500/10 border border-amber-500/30 rounded-xl flex flex-col justify-between gap-2">
                         <div>
                           <span className="text-[10.5px] font-black text-amber-300 uppercase tracking-wider block">
                             Envíos — Cargo por Mercado Envíos (a tu cargo)
@@ -2805,7 +2846,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                             Descuento de etiqueta / Mercado Envíos que descuenta Mercado Libre de tu cobro (ej: -$ 125,00).
                           </span>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
+                        <div className="flex items-center justify-end gap-1.5 pt-1 shrink-0">
                           <span className="text-xs font-mono font-black text-rose-400">-$</span>
                           <input
                             type="text"
@@ -2818,10 +2859,31 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                 setNewSaleMlShippingFee(val.replace(",", "."));
                               }
                             }}
-                            className="w-32 px-3 py-2 bg-zinc-950 border border-amber-500/40 focus:border-amber-400 rounded-xl text-xs font-black font-mono text-right text-amber-300 outline-none shadow-inner"
+                            className="w-28 px-3 py-2 bg-zinc-950 border border-amber-500/40 focus:border-amber-400 rounded-xl text-xs font-black font-mono text-right text-amber-300 outline-none shadow-inner"
                           />
                           <span className="text-[10px] font-mono font-bold text-zinc-400">UYU</span>
                         </div>
+                      </div>
+                    </div>
+                  ) : (
+                    /* Manual Discount for non-ML sales */
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-black text-zinc-500 uppercase tracking-wider">Descuento ($ UYU)</span>
+                      <div className="relative flex items-center">
+                        <span className="absolute left-3 text-xs font-mono font-black text-rose-400">-$</span>
+                        <input
+                          type="text"
+                          placeholder="0.00"
+                          value={newSaleDiscountAmount}
+                          onFocus={(e) => e.currentTarget.select()}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "" || /^[0-9]+([.,][0-9]*)?$/.test(val)) {
+                              setNewSaleDiscountAmount(val.replace(",", "."));
+                            }
+                          }}
+                          className="w-full pl-8 pr-3.5 py-2.5 bg-zinc-950/60 border border-zinc-800 focus:border-rose-500/60 focus:ring-1 focus:ring-rose-500/30 rounded-xl text-xs font-bold font-mono text-right text-rose-300 placeholder-zinc-500 outline-none shadow-inner"
+                        />
                       </div>
                     </div>
                   )}
@@ -2864,6 +2926,61 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                     />
                   </div>
 
+                  {/* SECCIÓN DE ENVÍOS COMPACTA EN UNA LÍNEA */}
+                  <div className="md:col-span-3 p-3 bg-zinc-900/30 border border-zinc-800/80 rounded-xl space-y-2 shadow-inner">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/40 pb-1.5">
+                      <p className="text-[10px] font-black uppercase tracking-wider text-indigo-400 flex items-center gap-1.5">
+                        <Truck className="h-3.5 w-3.5 text-indigo-400" />
+                        <span>Planificación y Logística de Envío</span>
+                      </p>
+                      <span className="text-[9px] text-zinc-500 font-semibold">
+                        * Si completás la dirección se registra automáticamente en Planificación de Envíos.
+                      </span>
+                    </div>
+                    
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
+                      {/* Dirección de Entrega */}
+                      <div className="space-y-1 md:col-span-5">
+                        <span className="text-[9.5px] font-black text-zinc-400 uppercase tracking-wider block">Dirección de Entrega (Opcional)</span>
+                        <input
+                          type="text"
+                          value={newSaleCustomerAddress}
+                          placeholder="Dirección (ej: Av. Rivera 3033)"
+                          onChange={(e) => setNewSaleCustomerAddress(e.target.value)}
+                          className="w-full px-3 py-2 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-white placeholder-zinc-600 outline-none shadow-inner"
+                        />
+                      </div>
+
+                      {/* Horario Coordinado de Delivery */}
+                      <div className="space-y-1 md:col-span-4">
+                        <span className="text-[9.5px] font-black text-zinc-400 uppercase tracking-wider block">Horario de Entrega / Delivery</span>
+                        <input
+                          type="text"
+                          value={newSaleDeliveryHours}
+                          placeholder="ej: Después de 17:00 hs"
+                          onChange={(e) => setNewSaleDeliveryHours(e.target.value)}
+                          className="w-full px-3 py-2 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-white placeholder-zinc-600 outline-none shadow-inner"
+                        />
+                      </div>
+
+                      {/* Estado del Reparto */}
+                      <div className="space-y-1 md:col-span-3">
+                        <span className="text-[9.5px] font-black text-zinc-400 uppercase tracking-wider block">Estado del Reparto</span>
+                        <select
+                          value={newSaleShippingStatus}
+                          onChange={(e) => setNewSaleShippingStatus(e.target.value)}
+                          className="w-full px-3 py-2 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold text-zinc-200 outline-none cursor-pointer shadow-sm"
+                          style={{ color: "inherit", backgroundColor: "inherit" }}
+                        >
+                          <option value="Pendiente" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>Pendiente</option>
+                          <option value="En Viaje" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>En Viaje</option>
+                          <option value="Entregado" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>Entregado</option>
+                          <option value="Cancelado" style={{ color: "#ffffff", backgroundColor: "#18181b" }}>Cancelado</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+
                   {/* Bypass Stock toggle (Historical/Old Sales) */}
                   <div className="flex items-center space-x-3 bg-amber-500/10 border border-amber-500/20 rounded-xl px-4 py-3.5 select-none md:col-span-3 shadow-inner">
                     <input
@@ -2895,7 +3012,9 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
               {/* LIVE SIMULATED REVENUE DISTRIBUTION PREVIEW */}
               {newSaleItems.length > 0 && (() => {
-                const totalMontoVenta = newSaleItems.reduce((acc, it) => acc + (Number(it.totalPrice) || 0), 0);
+                const grossMontoVenta = newSaleItems.reduce((acc, it) => acc + (Number(it.totalPrice) || 0), 0);
+                const cleanDiscountAmount = Math.min(grossMontoVenta, parseDecimalInput(newSaleDiscountAmount));
+                const totalMontoVenta = Number((grossMontoVenta - cleanDiscountAmount).toFixed(2));
                 const totalCostoProd = newSaleItems.reduce((acc, it) => acc + (it.quantity * (Number(it.costPrice) || 0)), 0);
                 const isMLCanal = isMercadoLibreChannel(newSaleCanal);
                 const totalComisionML = isMLCanal ? newSaleItems.reduce((acc, it) => acc + (it.quantity * (Number(it.comisionML) || 0)), 0) : 0;
@@ -2910,14 +3029,21 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                 return (
                   <div className="p-5 bg-indigo-500/5 backdrop-blur-md border border-indigo-500/15 rounded-xl space-y-3">
                     <p className="text-[10.5px] font-black uppercase tracking-wider text-indigo-400">
-                      Simulación de Distribución de Comisión para esta Operación {isMLCanal && "(Incluye Cargos ML y Mercado Envíos)"}
+                      Simulación de Distribución de Comisión para esta Operación {isMLCanal && "(Incluye Cupón, Cargos ML y Mercado Envíos)"}
                     </p>
                     <div className={`grid grid-cols-2 ${isMLCanal ? "md:grid-cols-7" : "md:grid-cols-5"} gap-3.5 pt-1 font-mono`}>
                       <div>
-                        <span className="block text-[9.5px] text-zinc-500 uppercase font-sans font-bold">Monto Venta</span>
+                        <span className="block text-[9.5px] text-zinc-500 uppercase font-sans font-bold">
+                          {cleanDiscountAmount > 0 ? "Precio Neto Venta" : "Monto Venta"}
+                        </span>
                         <span className="text-sm font-black text-zinc-100">
                           $ {formatUYU(totalMontoVenta)} UYU
                         </span>
+                        {cleanDiscountAmount > 0 && (
+                          <span className="block text-[9px] text-rose-400 font-bold">
+                            Lista ${formatUYU(grossMontoVenta)} - ${formatUYU(cleanDiscountAmount)} cupón
+                          </span>
+                        )}
                       </div>
                       <div>
                         <span className="block text-[9.5px] text-zinc-500 uppercase font-sans font-bold">Costo de Prod</span>
