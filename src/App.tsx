@@ -12,7 +12,7 @@ import {
   Moon,
   Accessibility
 } from "lucide-react";
-import { Product, ShopState, CartItem, getVariantAvailableStock } from "./types";
+import { Product, ShopState, CartItem, getVariantAvailableStock, isProductInStock } from "./types";
 import ThemeStyles, { getAccessiblePromoColors } from "./components/ThemeStyles";
 import { optimizeImageUrl } from "./utils/imageOptimizer";
 import ProductSlider from "./components/ProductSlider";
@@ -386,6 +386,7 @@ export default function App() {
 
     if (prodId) {
       const prod = productsList.find((p) => {
+        if (p.active === false || p.paused || !isProductInStock(p)) return false;
         const idMatches = String(p.id) === String(prodId);
         const nameSlug = p.name ? generateSlug(p.name) : "";
         const slugMatches = nameSlug && nameSlug === prodId;
@@ -1210,13 +1211,25 @@ export default function App() {
             }
             return rest;
           });
+          const publicCacheSettings = data.settings ? (() => {
+            const {
+              mercadopagoAccessToken: _mpTok,
+              resendApiKey: _resKey,
+              mailgunApiKey: _mgKey,
+              googleClientSecret: _gSec,
+              emailSenderSmtpPass: _smtpPass,
+              emailSenderSmtpUser: _smtpUser,
+              ...restSettings
+            } = data.settings as any;
+            return restSettings;
+          })() : data.settings;
           localStorage.setItem(
             "juem_store_cache_v1",
             JSON.stringify({
               categories: data.categories,
               dbCategories: data.dbCategories,
               dbSubcategories: data.dbSubcategories,
-              settings: data.settings,
+              settings: publicCacheSettings,
               coupons: data.coupons,
               products: publicCacheProducts
             })
@@ -1239,7 +1252,7 @@ export default function App() {
             prodId = urlParams.get("product");
           }
           if (prodId && data.products) {
-            const prod = data.products.find((p) => String(p.id) === String(prodId));
+            const prod = data.products.find((p) => p.active !== false && !p.paused && isProductInStock(p) && String(p.id) === String(prodId));
             if (prod) {
               setSelectedProduct(prod);
             }
@@ -1378,7 +1391,7 @@ export default function App() {
 
 
 
-  const featuredProducts = displayProducts.filter((p) => p.featured && !p.paused && p.active !== false);
+  const featuredProducts = displayProducts.filter((p) => p.featured && !p.paused && p.active !== false && isProductInStock(p));
 
   const isChristmasTheme =
     store.settings?.activeTheme === "navidad" ||
@@ -1855,7 +1868,7 @@ export default function App() {
                     }}
                     onAddToCart={(p, sz, col, qty) => handleAddToCart(p, sz, col, qty)}
                     settings={store.settings}
-                    allProducts={store.products}
+                    allProducts={displayProducts}
                     dbCategories={store.dbCategories || []}
                     onViewProduct={(p) => {
                       setSelectedProduct(p);
@@ -1901,7 +1914,7 @@ export default function App() {
                           }
                         } else if (slideLink.startsWith("product:")) {
                           const prodId = slideLink.replace("product:", "");
-                          const prod = store.products.find((p) => String(p.id) === String(prodId));
+                          const prod = displayProducts.find((p) => String(p.id) === String(prodId) && p.active !== false && !p.paused && isProductInStock(p));
                           if (prod) {
                             handleOpenProduct(prod);
                           }
@@ -1981,6 +1994,7 @@ export default function App() {
                               (p) =>
                                 !p.paused &&
                                 p.active !== false &&
+                                isProductInStock(p) &&
                                 (p.categoria_id === catObj.id ||
                                   p.category?.toLowerCase() === catObj.nombre?.toLowerCase() ||
                                   (p.categorias_adicionales && p.categorias_adicionales.includes(catObj.id)))

@@ -499,6 +499,57 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
 
   const [expandedNewVariantIdx, setExpandedNewVariantIdx] = useState<number | null>(null);
   const [expandedEditVariantIdx, setExpandedEditVariantIdx] = useState<number | null>(null);
+  const [mpVerifyStatus, setMpVerifyStatus] = useState<{
+    loading: boolean;
+    configured?: boolean;
+    valid?: boolean;
+    inDatabase?: boolean;
+    isTest?: boolean;
+    publicKeyMismatch?: boolean;
+    message?: string;
+  } | null>(null);
+
+  const verifyMercadoPagoCredentials = async (overrideToken?: string, overridePubKey?: string) => {
+    setMpVerifyStatus({ loading: true });
+    try {
+      const resp = await fetch("/api/admin/mercadopago/verify", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${authToken || localStorage.getItem("apex_admin_token") || ""}`
+        },
+        body: JSON.stringify({
+          accessToken: overrideToken ?? editingSettings?.mercadopagoAccessToken ?? "",
+          publicKey: overridePubKey ?? editingSettings?.mercadopagoPublicKey ?? ""
+        })
+      });
+      const data = await resp.json();
+      setMpVerifyStatus({
+        loading: false,
+        configured: data.configured,
+        valid: data.valid,
+        inDatabase: data.inDatabase,
+        isTest: data.isTest,
+        publicKeyMismatch: data.publicKeyMismatch,
+        message: data.message
+      });
+      return data;
+    } catch {
+      setMpVerifyStatus({
+        loading: false,
+        configured: false,
+        valid: false,
+        message: "No se pudo verificar el estado de Mercado Pago con el servidor."
+      });
+      return null;
+    }
+  };
+
+  useEffect(() => {
+    if (adminSection === "payments" && editingSettings?.mercadopagoActive !== false) {
+      verifyMercadoPagoCredentials();
+    }
+  }, [adminSection]);
 
   useEffect(() => {
     setExpandedEditVariantIdx(null);
@@ -14135,6 +14186,33 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                               </div>
                             </div>
 
+                            {/* Estado de verificación real de credenciales */}
+                            {mpVerifyStatus && (
+                              <div className={`p-3 rounded-xl border text-[11px] flex items-center justify-between gap-3 ${
+                                mpVerifyStatus.loading
+                                  ? "bg-slate-50 dark:bg-zinc-900/50 border-slate-200 dark:border-zinc-800 text-slate-600 dark:text-zinc-300"
+                                  : mpVerifyStatus.valid && mpVerifyStatus.inDatabase && !mpVerifyStatus.isTest && !mpVerifyStatus.publicKeyMismatch
+                                    ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-700 dark:text-emerald-400"
+                                    : mpVerifyStatus.valid
+                                      ? "bg-amber-500/10 border-amber-500/25 text-amber-700 dark:text-amber-400"
+                                      : "bg-rose-500/10 border-rose-500/25 text-rose-700 dark:text-rose-400"
+                              }`}>
+                                <span className="font-semibold">
+                                  {mpVerifyStatus.loading
+                                    ? "Verificando conexión con Mercado Pago..."
+                                    : `${mpVerifyStatus.valid && mpVerifyStatus.inDatabase ? "✓ " : "⚠️ "}${mpVerifyStatus.message || ""}${mpVerifyStatus.publicKeyMismatch ? " (Advertencia: Public Key y Access Token mezclan modo Prueba/Producción)." : ""}`}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => verifyMercadoPagoCredentials()}
+                                  disabled={mpVerifyStatus.loading}
+                                  className="shrink-0 px-2.5 py-1 rounded-lg border border-current/25 text-[10px] font-bold hover:opacity-80 cursor-pointer"
+                                >
+                                  Reprobar
+                                </button>
+                              </div>
+                            )}
+
                             {/* Botón directo de verificación y salvado de claves */}
                             <div className="mt-3 pt-3 border-t border-dashed border-slate-200 dark:border-zinc-800 flex flex-col sm:flex-row items-center justify-between gap-3 bg-slate-50 dark:bg-zinc-900/40 p-4 rounded-xl">
                               <div className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-md">
@@ -14144,11 +14222,21 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                               <button
                                 type="button"
                                 id="btn-save-mercadopago-keys"
-                                onClick={() => {
-                                  const updatedState = { ...store, settings: editingSettings };
-                                  saveStateToServer(updatedState).then(() => {
-                                    showAdminToast("¡Aceptado! Credenciales de Mercado Pago guardadas con éxito.", "success");
-                                  });
+                                onClick={async () => {
+                                  const cleanedSettings = {
+                                    ...editingSettings,
+                                    mercadopagoPublicKey: typeof editingSettings.mercadopagoPublicKey === "string" ? editingSettings.mercadopagoPublicKey.trim() : editingSettings.mercadopagoPublicKey,
+                                    mercadopagoAccessToken: typeof editingSettings.mercadopagoAccessToken === "string" ? editingSettings.mercadopagoAccessToken.trim() : editingSettings.mercadopagoAccessToken
+                                  };
+                                  setEditingSettings(cleanedSettings);
+                                  const updatedState = { ...store, settings: cleanedSettings };
+                                  await saveStateToServer(updatedState);
+                                  const verifyRes = await verifyMercadoPagoCredentials(cleanedSettings.mercadopagoAccessToken, cleanedSettings.mercadopagoPublicKey);
+                                  if (verifyRes?.valid) {
+                                    showAdminToast(verifyRes.message || "Credenciales de Mercado Pago guardadas y verificadas.", "success");
+                                  } else {
+                                    showAdminToast(verifyRes?.message || "Claves guardadas, pero revisa el Access Token de Mercado Pago.", "error");
+                                  }
                                 }}
                                 disabled={saving}
                                 className="w-full sm:w-auto shrink-0 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white font-extrabold text-xs rounded-xl shadow-md shadow-emerald-600/10 hover:shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer active:scale-95"

@@ -1,4 +1,4 @@
-import { Product, ShopState, getProductDiscountInfo } from "../types";
+import { Product, ShopState, getProductDiscountInfo, isProductInStock } from "../types";
 import { optimizeImageUrl } from "../utils/imageOptimizer";
 import { calculateRelevance, normalizeText } from "../utils/searchHelpers";
 
@@ -28,7 +28,7 @@ export default function HeaderSearchSuggestions({
   );
 
   const matchingProds = store.products
-    .filter((p) => !p.paused && p.active !== false)
+    .filter((p) => !p.paused && p.active !== false && isProductInStock(p))
     .map((p) => ({
       product: p,
       score: calculateRelevance(p, tempSearchQuery, store.dbCategories, store.dbSubcategories)
@@ -42,6 +42,7 @@ export default function HeaderSearchSuggestions({
     (p) =>
       !p.paused &&
       p.active !== false &&
+      isProductInStock(p) &&
       calculateRelevance(p, tempSearchQuery, store.dbCategories, store.dbSubcategories) > 0
   ).length;
 

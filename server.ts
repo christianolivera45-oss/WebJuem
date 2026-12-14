@@ -401,6 +401,28 @@ function sanitizeProductsImages(products: any[] | undefined): { products: any[];
   return { products: sanitized, modified };
 }
 
+function getServerProductAvailableStock(product: any): number {
+  if (!product) return 0;
+  if (Array.isArray(product.variants) && product.variants.length > 0) {
+    return product.variants.reduce((total: number, v: any) => {
+      if (!v) return total;
+      if (v.stock !== undefined && v.stock !== null && !isNaN(Number(v.stock))) {
+        return total + Math.max(0, Number(v.stock));
+      }
+      return total + Math.max(0, Number(v.stockPinamar || 0) + Number(v.stockMontevideo || 0));
+    }, 0);
+  }
+  const branchSum = Number(product.stockPinamar || 0) + Number(product.stockMontevideo || 0);
+  if (branchSum > 0) return branchSum;
+  return Math.max(0, Number(product.stock || 0));
+}
+
+function isServerProductVisibleInStorefront(product: any): boolean {
+  if (!product) return false;
+  if (product.active === false || product.paused === true || product.hidden === true) return false;
+  return getServerProductAvailableStock(product) > 0;
+}
+
 function buildPublicStorePayload(
   state: ShopState,
   maxProducts?: number,
@@ -448,7 +470,7 @@ function buildPublicStorePayload(
   }
 
   const { products: externalized } = sanitizeProductsImages(state.products || []);
-  const activeProducts = externalized.filter((p: any) => p.active !== false && p.paused !== true);
+  const activeProducts = recalculateComboStocks(externalized).filter(isServerProductVisibleInStorefront);
   const sliced = typeof maxProducts === "number" ? activeProducts.slice(0, maxProducts) : activeProducts;
 
   const normalizeSlugForMatch = (txt: string) =>
@@ -1238,6 +1260,7 @@ async function sendApprovalEmails(order: any, settings: any) {
       customerPhone: order.customerPhone,
       subtotal: order.subtotal,
       discountAmount: order.discountAmount,
+      surchargeAmount: order.surchargeAmount || 0,
       shippingCost: order.shippingCost,
       total: order.total,
       couponCode: order.couponCode || null,
@@ -1248,26 +1271,32 @@ async function sendApprovalEmails(order: any, settings: any) {
 
     const { subject, html } = generateOrderCreatedEmailHtml(completeOrderForEmail, settings);
     
-    // Send and log email to customer
-    await sendEmail({
-      settings: settings,
-      to: order.customerEmail,
-      subject,
-      html
-    });
+    // Send and log email to customer only if email is valid
+    if (order.customerEmail && String(order.customerEmail).includes("@")) {
+      try {
+        await sendEmail({
+          settings: settings,
+          to: order.customerEmail,
+          subject,
+          html
+        });
 
-    const logId = "email-log-" + Math.random().toString(36).substring(2, 10);
-    await logEmailDelivery({
-      id: logId,
-      timestamp: new Date().toISOString(),
-      to: order.customerEmail,
-      orderId: order.id,
-      emailType: "pago_aprobado",
-      subject,
-      body: html,
-      status: "success",
-      error: undefined
-    });
+        const logId = "email-log-" + Math.random().toString(36).substring(2, 10);
+        await logEmailDelivery({
+          id: logId,
+          timestamp: new Date().toISOString(),
+          to: order.customerEmail,
+          orderId: order.id,
+          emailType: "pago_aprobado",
+          subject,
+          body: html,
+          status: "success",
+          error: undefined
+        });
+      } catch (custEmailErr) {
+        console.error(`[Email] Error enviando mail de aprobación al cliente (${order.customerEmail}):`, custEmailErr);
+      }
+    }
 
     // Always send a notification / copy of the order details sheet to the company email
     const formattedOrderId = order.id.length > 8 ? order.id.substring(0, 6).toUpperCase() : order.id;
@@ -2022,8 +2051,9 @@ function parseMercadoPagoPayment(mpPaymentData: any) {
   }
 
   const transactionAmount = Number(mpPaymentData.transaction_amount || 0);
-  const netReceived = (mpPaymentData.net_received_amount !== undefined && mpPaymentData.net_received_amount !== null)
-    ? Number(mpPaymentData.net_received_amount)
+  const rawNetReceived = mpPaymentData.transaction_details?.net_received_amount ?? mpPaymentData.net_received_amount;
+  const netReceived = (rawNetReceived !== undefined && rawNetReceived !== null)
+    ? Number(rawNetReceived)
     : Math.max(0, transactionAmount - totalFee);
 
   const cardLastFour = mpPaymentData.card?.last_four_digits || undefined;
@@ -2061,22 +2091,34 @@ async function approveOrderAndDeductStock(
       await client.query("BEGIN;");
       
       // Lock the order to prevent concurrent updates
-      const orderRes = await client.query("SELECT current_status FROM public.orders WHERE id = $1 FOR UPDATE;", [orderId]);
+      const orderRes = await client.query("SELECT current_status, bypass_stock_deduction FROM public.orders WHERE id = $1 FOR UPDATE;", [orderId]);
       if (orderRes.rows.length === 0) {
         await client.query("ROLLBACK;");
         return "not_found";
       }
       
-      const prevStatus = orderRes.rows[0].current_status;
-      if (prevStatus === "pago_aprobado") {
-        await client.query("COMMIT;");
-        return "already_approved";
-      }
-      
-      // Update order status with verified status and payment info
       const feeVal = (extraPaymentData?.paymentFee !== undefined && extraPaymentData?.paymentFee !== null) ? extraPaymentData.paymentFee : null;
       const netVal = (extraPaymentData?.paymentNetReceived !== undefined && extraPaymentData?.paymentNetReceived !== null) ? extraPaymentData.paymentNetReceived : null;
       const detailsVal = extraPaymentData?.paymentDetails ? JSON.stringify(extraPaymentData.paymentDetails) : null;
+
+      const prevStatus = orderRes.rows[0].current_status;
+      if (prevStatus === "pago_aprobado") {
+        // Backfill financial breakdown if missing without re-deducting stock
+        if (paymentId || feeVal !== null || netVal !== null || detailsVal !== null) {
+          await client.query(`
+            UPDATE public.orders
+            SET payment_id = COALESCE(payment_id, $2),
+                payment_fee = COALESCE($3, payment_fee),
+                payment_net_received = COALESCE($4, payment_net_received),
+                payment_details = COALESCE($5::jsonb, payment_details),
+                updated_at = NOW()
+            WHERE id = $1;
+          `, [orderId, paymentId || null, feeVal, netVal, detailsVal]);
+        }
+        await client.query("COMMIT;");
+        invalidateDbCache();
+        return "already_approved";
+      }
 
       await client.query(`
         UPDATE public.orders 
@@ -2090,7 +2132,9 @@ async function approveOrderAndDeductStock(
       `, [orderId, paymentId || null, feeVal, netVal, detailsVal]);
       
       // Deduct stock prioritizing Pinamar, then Montevideo
-      await deductStockDb(client, orderId);
+      if (!orderRes.rows[0].bypass_stock_deduction) {
+        await deductStockDb(client, orderId);
+      }
       
       await client.query("COMMIT;");
       console.log(`[Seguridad Stock] Transacción completada con éxito. Stock descontado para Orden ${orderId}.`);
@@ -2135,6 +2179,10 @@ async function approveOrderAndDeductStock(
         if (o.id === orderId) {
           if (o.status === "pago_aprobado") {
             alreadyApproved = true;
+            if (paymentId && !o.paymentId) o.paymentId = paymentId;
+            if (extraPaymentData?.paymentFee !== undefined) o.paymentFee = extraPaymentData.paymentFee;
+            if (extraPaymentData?.paymentNetReceived !== undefined) o.paymentNetReceived = extraPaymentData.paymentNetReceived;
+            if (extraPaymentData?.paymentDetails) o.paymentDetails = extraPaymentData.paymentDetails;
           } else {
             o.status = "pago_aprobado";
             o.updatedAt = new Date().toISOString();
@@ -2144,10 +2192,12 @@ async function approveOrderAndDeductStock(
             if (extraPaymentData?.paymentDetails) o.paymentDetails = extraPaymentData.paymentDetails;
             
             // Deduct in-memory stock prioritizing Pinamar, then Montevideo
-            if (o.items && Array.isArray(o.items)) {
+            if (!o.bypassStockDeduction && o.items && Array.isArray(o.items)) {
               const formattedItems = o.items.map((it: any) => ({
                 productId: it.productId,
                 variantId: it.variantId,
+                sizeSelected: it.sizeSelected,
+                colorSelected: it.colorSelected,
                 quantity: it.quantity
               }));
               deductStockMemory(formattedItems, o.depositoOrigen);
@@ -6130,11 +6180,29 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
 
         const sanitizedUpload = sanitizeProductsImages(recalculateComboStocks(mergedIncomingProducts));
+        const baseSettings = (baselineState.settings || {}) as Record<string, any>;
+        const mergedSettings = { ...(settings || {}) } as Record<string, any>;
+        const protectedSecretKeys = [
+          "mercadopagoAccessToken",
+          "mercadopagoWebhookSecret",
+          "resendApiKey",
+          "mailgunApiKey",
+          "googleClientSecret",
+          "emailSenderSmtpPass",
+          "emailSenderSmtpUser"
+        ];
+        for (const sKey of protectedSecretKeys) {
+          const incomingVal = mergedSettings[sKey];
+          const existingVal = baseSettings[sKey];
+          if ((incomingVal === undefined || incomingVal === null || String(incomingVal).trim() === "") && existingVal && String(existingVal).trim() !== "" && !req.body?.allowClearSecrets) {
+            mergedSettings[sKey] = existingVal;
+          }
+        }
         currentStoreState = { 
           ...baselineState, // Preserve adminCredentials and full baseline fields
           products: sanitizedUpload.products, 
           categories, 
-          settings,
+          settings: mergedSettings as any,
           dbCategories: Array.isArray(dbCategories) ? dbCategories : baselineState.dbCategories,
           dbSubcategories: Array.isArray(dbSubcategories) ? dbSubcategories : baselineState.dbSubcategories,
           coupons: Array.isArray(coupons) ? coupons : baselineState.coupons,
@@ -11715,13 +11783,14 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const sanitizedPhone = sanitizeHtmlString(customerPhone || "").trim().substring(0, 50);
       const sanitizedNotes = sanitizeHtmlString(notes || "").trim().substring(0, 1000);
       
+      const effectiveBypassStock = isAdmin ? !!bypassStockDeduction : false;
       let finalNotes = sanitizedNotes;
-      if (bypassStockDeduction) {
+      if (effectiveBypassStock) {
         finalNotes = `[HISTORIC_NO_STOCK] [Venta Histórica - Sin Descontar Stock] ${sanitizedNotes}`.trim();
       }
 
       let status: string = "pedido_iniciado"; // initial state
-      if (req.body.status && ["pago_aprobado", "pago_pendiente", "pago_rechazado", "pedido_iniciado"].includes(req.body.status)) {
+      if (isAdmin && req.body.status && ["pago_aprobado", "pago_pendiente", "pago_rechazado", "pedido_iniciado"].includes(req.body.status)) {
         status = req.body.status;
       }
       const pool = getDbPool();
@@ -11841,7 +11910,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         });
       }
 
-      const verifiedShippingCost = Number(shippingCost || 0);
+      const rawShipping = Number(shippingCost);
+      let verifiedShippingCost = (Number.isFinite(rawShipping) && rawShipping > 0) ? Number(rawShipping.toFixed(2)) : 0;
 
       // Check coupon validation server-side
       let serverDiscountAmount = 0;
@@ -11861,7 +11931,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             if (cType === 'fixed') {
               serverDiscountAmount = Math.min(serverSubtotal, Number(dbCoupon.discount_amount || 0));
             } else if (cType === 'free_shipping') {
-              serverDiscountAmount = verifiedShippingCost;
+              verifiedShippingCost = 0;
+              serverDiscountAmount = 0;
             } else {
               serverDiscountAmount = Number(((serverSubtotal * Number(dbCoupon.discount_percent || 0)) / 100).toFixed(2));
             }
@@ -11886,7 +11957,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       // Secure server-side calculation of the Mercado Pago surcharge fee
       let serverSurchargeAmount = 0;
       const officialSettings = officialState.settings || currentStoreState.settings || {};
-      const mercadopagoSurchargePercent = Number((officialSettings as any).mercadopagoSurchargePercent || 0);
+      const mercadopagoSurchargePercent = Number(String((officialSettings as any).mercadopagoSurchargePercent || 0).replace(",", ".")) || 0;
       if (sanitizedPaymentMethod === "mercadopago" && mercadopagoSurchargePercent > 0) {
         serverSurchargeAmount = Math.round((serverSubtotal - serverDiscountAmount + verifiedShippingCost) * mercadopagoSurchargePercent / 100);
       }
@@ -11899,7 +11970,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           await client.query("BEGIN;");
           
           // Verify stock with FOR UPDATE lock on every item to prevent race-condition oversellings (public checkout only)
-          if (!bypassStockDeduction && !isAdmin) {
+          if (!effectiveBypassStock && !isAdmin) {
             for (const item of verifiedItems) {
               if (item.variantId) {
                 const vRes = await client.query(
@@ -11950,7 +12021,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             sanitizedPaymentMethod,
             sanitizedDepositoOrigen,
             sanitizedCanal,
-            !!bypassStockDeduction,
+            !!effectiveBypassStock,
             parsedCreatedAt,
             serverSurchargeAmount
           ]);
@@ -11981,7 +12052,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             ]);
           }
 
-          if (status === "pago_aprobado" && !bypassStockDeduction) {
+          if (status === "pago_aprobado" && !effectiveBypassStock) {
             try {
               await deductStockDb(client, orderId);
             } catch (deductErr) {
@@ -12009,7 +12080,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       } else {
         // Safe, verified file-system backup fallback:
         // Pre-emptively verify in-memory stock limits before generating the offline order (public checkout only)
-        if (!bypassStockDeduction && !isAdmin) {
+        if (!effectiveBypassStock && !isAdmin) {
           for (const item of verifiedItems) {
             const dbProd = officialProducts.find(p => Number(p.id) === Number(item.productId));
             if (!dbProd) {
@@ -12044,10 +12115,10 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           mlShippingFee: verifiedMlShippingFee,
           surchargeAmount: serverSurchargeAmount,
           total: serverTotal,
-          couponCode,
+          couponCode: validCouponCodeToSave || couponCode,
           status: status as any,
           notes: finalNotes,
-          bypassStockDeduction: !!bypassStockDeduction,
+          bypassStockDeduction: !!effectiveBypassStock,
           paymentMethod: sanitizedPaymentMethod,
           depositoOrigen: sanitizedDepositoOrigen as any,
           canal: sanitizedCanal,
@@ -12068,7 +12139,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         };
 
         // Deduct stock in-memory if status is pago_aprobado
-        if (status === "pago_aprobado" && !bypassStockDeduction) {
+        if (status === "pago_aprobado" && !effectiveBypassStock) {
           deductStockMemory(verifiedItems, sanitizedDepositoOrigen);
         }
 
@@ -12643,6 +12714,89 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     }
   });
 
+  // POST verify Mercado Pago credentials for admin panel
+  app.post("/api/admin/mercadopago/verify", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!isValidToken(authHeader)) {
+      return res.status(403).json({ success: false, message: "Acceso denegado. Se requiere autenticación de administrador principal." });
+    }
+
+    try {
+      const officialState = await getDbState();
+      const settings = (officialState.settings || currentStoreState.settings || {}) as any;
+      const bodyToken = typeof req.body?.accessToken === "string" ? req.body.accessToken.trim() : "";
+      const bodyPublicKey = typeof req.body?.publicKey === "string" ? req.body.publicKey.trim() : "";
+
+      const dbToken = settings.mercadopagoAccessToken?.trim() || "";
+      const envToken = process.env.MERCADOPAGO_ACCESS_TOKEN?.trim() || "";
+      const inDatabase = Boolean(bodyToken || dbToken);
+      const inEnv = Boolean(envToken);
+      const accessToken = bodyToken || dbToken || envToken;
+      const publicKey = bodyPublicKey || settings.mercadopagoPublicKey?.trim() || process.env.MERCADOPAGO_PUBLIC_KEY?.trim() || "";
+
+      if (!accessToken) {
+        return res.json({
+          success: true,
+          configured: false,
+          valid: false,
+          inDatabase: false,
+          inEnv: false,
+          message: "Falta configurar el Access Token de Mercado Pago en la base de datos. Pégalo arriba y haz clic en Aceptar y Guardar Claves."
+        });
+      }
+
+      const isTestToken = accessToken.startsWith("TEST-");
+      const isTestPublicKey = publicKey ? publicKey.startsWith("TEST-") : isTestToken;
+      const publicKeyMismatch = Boolean(publicKey) && (isTestToken !== isTestPublicKey);
+
+      const mpResp = await fetch("https://api.mercadopago.com/users/me", {
+        headers: {
+          "Authorization": `Bearer ${accessToken}`,
+          "Content-Type": "application/json"
+        }
+      });
+
+      if (!mpResp.ok) {
+        return res.json({
+          success: true,
+          configured: true,
+          valid: false,
+          inDatabase,
+          inEnv,
+          isTest: isTestToken,
+          publicKeyMismatch,
+          message: `Mercado Pago rechazó el Access Token (HTTP ${mpResp.status}). Verifica que no esté vencido ni revocado.`
+        });
+      }
+
+      const me = await mpResp.json() as any;
+      let statusMessage = isTestToken
+        ? `Token de PRUEBA válido (${me.site_id || "MLU"} - ${me.nickname || "Cuenta MP"}). Recuerda usar credenciales de Producción (APP_USR-) para cobros reales.`
+        : `Credenciales de Producción verificadas (${me.site_id || "MLU"} - ${me.nickname || "Cuenta MP"}).`;
+      if (!inDatabase && inEnv) {
+        statusMessage = `El Access Token NO está guardado en la base de datos (solo activo en variables de entorno de este servidor). Pégalo aquí y guarda para que funcione también en juem.com.uy.`;
+      }
+      return res.json({
+        success: true,
+        configured: true,
+        valid: true,
+        inDatabase,
+        inEnv,
+        isTest: isTestToken,
+        siteId: me.site_id || null,
+        nickname: me.nickname || null,
+        publicKeyMismatch,
+        message: statusMessage
+      });
+    } catch (err: any) {
+      console.error("[MP Verify] Error verificando credenciales:", err);
+      return res.status(500).json({
+        success: false,
+        message: "No se pudo conectar con la API de Mercado Pago para verificar las credenciales."
+      });
+    }
+  });
+
   // POST sync payment fees and real net income from Mercado Pago API
   app.post("/api/orders/:id/sync-mercadopago", async (req, res) => {
     const authHeader = req.headers.authorization;
@@ -12671,13 +12825,14 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
       let mpPaymentData: any = null;
 
-      // 1. Try to fetch directly by paymentId if known
-      if (order.paymentId && order.paymentId !== "null" && String(order.paymentId).trim()) {
+      // 1. Try to fetch directly by paymentId if known and numeric
+      const cleanOrderPaymentId = order.paymentId && /^\d+$/.test(String(order.paymentId).trim()) ? String(order.paymentId).trim() : "";
+      if (cleanOrderPaymentId) {
         try {
-          console.log(`[Sync MP] Buscando pago por ID de operación: ${order.paymentId}`);
-          mpPaymentData = await paymentApi.get({ id: String(order.paymentId).trim() });
+          console.log(`[Sync MP] Buscando pago por ID de operación: ${cleanOrderPaymentId}`);
+          mpPaymentData = await paymentApi.get({ id: cleanOrderPaymentId });
         } catch (fetchErr: any) {
-          console.warn(`[Sync MP] Error consultando por ID ${order.paymentId}:`, fetchErr.message);
+          console.warn(`[Sync MP] Error consultando por ID ${cleanOrderPaymentId}:`, fetchErr.message);
         }
       }
 
@@ -12719,6 +12874,33 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const parsedMP = parseMercadoPagoPayment(mpPaymentData);
       console.log(`[Sync MP] Datos parseados con éxito:`, parsedMP);
 
+      // If Mercado Pago confirms payment is approved and order was not yet approved, run full approval + stock deduction + email flow
+      if (parsedMP.status === "approved" && order.status !== "pago_aprobado") {
+        await approveOrderAndDeductStock(
+          order.id,
+          parsedMP.paymentId,
+          parsedMP.transactionAmount,
+          {
+            paymentFee: parsedMP.totalFee,
+            paymentNetReceived: parsedMP.netReceivedAmount,
+            paymentDetails: parsedMP
+          }
+        );
+        const refreshedState = await getDbState(true);
+        currentStoreState = refreshedState;
+        const updatedOrder = refreshedState.orders?.find(o => o.id === order.id);
+        return res.json({
+          success: true,
+          message: "Pago aprobado confirmado, stock descontado y datos financieros sincronizados.",
+          order: updatedOrder,
+          paymentDetails: parsedMP
+        });
+      }
+
+      const nextStatus = parsedMP.status === "approved"
+        ? "pago_aprobado"
+        : (parsedMP.status === "rejected" && order.status !== "pago_aprobado" ? "pago_rechazado" : order.status);
+
       const pool = getDbPool();
       if (pool && !dbUnavailable) {
         await pool.query(`
@@ -12727,7 +12909,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
               payment_fee = $2,
               payment_net_received = $3,
               payment_details = $4::jsonb,
-              current_status = CASE WHEN $5 = 'approved' THEN 'pago_aprobado' ELSE current_status END,
+              current_status = $5,
               updated_at = NOW() 
           WHERE id = $6;
         `, [
@@ -12735,7 +12917,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           parsedMP.totalFee,
           parsedMP.netReceivedAmount,
           JSON.stringify(parsedMP),
-          parsedMP.status,
+          nextStatus,
           order.id
         ]);
 
@@ -12760,7 +12942,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                 paymentFee: parsedMP.totalFee,
                 paymentNetReceived: parsedMP.netReceivedAmount,
                 paymentDetails: parsedMP,
-                status: parsedMP.status === "approved" ? "pago_aprobado" : o.status,
+                status: nextStatus as any,
                 updatedAt: new Date().toISOString()
               };
             }
@@ -12799,6 +12981,15 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         return res.status(404).json({ success: false, message: "El pedido especificado no fue encontrado o no está guardado de forma persistente." });
       }
 
+      if (order.status === "pago_aprobado") {
+        return res.status(400).json({ success: false, message: "Este pedido ya figura como pagado y aprobado." });
+      }
+
+      const expectedTotal = Number(order.total || 0);
+      if (!Number.isFinite(expectedTotal) || expectedTotal <= 0) {
+        return res.status(400).json({ success: false, message: "El total del pedido debe ser mayor a $0 UYU para generar un pago en Mercado Pago." });
+      }
+
       // Read current store settings
       const settings = officialState.settings || currentStoreState.settings;
       const accessToken = settings.mercadopagoAccessToken?.trim() || process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
@@ -12811,34 +13002,48 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       }
 
       // Build safe itemized preference list directly from server-verified database values.
-      // We calculate the scale factor on products only, so discount is correctly applied to products without distorting shipping or surcharge.
-      const baseProductTotal = Number(order.subtotal) - Number(order.discountAmount || 0);
-      const itemScaleFactor = order.subtotal > 0 ? (baseProductTotal / order.subtotal) : 1;
-      
-      const items = order.items.map((it: any) => {
-        let title = it.productName;
+      // Scale factor is applied only to products, avoiding shipping/surcharge distortion.
+      const baseProductTotal = Math.max(0, Number(order.subtotal || 0) - Number(order.discountAmount || 0));
+      const itemScaleFactor = Number(order.subtotal || 0) > 0 ? (baseProductTotal / Number(order.subtotal)) : 1;
+
+      const items: Array<{ title: string; quantity: number; unit_price: number; currency_id: string }> = [];
+      for (const it of order.items || []) {
+        let title = String(it.productName || "Artículo").substring(0, 200);
         const options = [];
         if (it.sizeSelected) options.push(`Talle/Mat: ${it.sizeSelected}`);
         if (it.colorSelected) options.push(`Col: ${it.colorSelected}`);
         if (options.length > 0) title += ` (${options.join(", ")})`;
 
-        // Multiply item unit price by item scale factor and round to integer per MP spec
-        const finalPriceUYU = Math.round(Number(it.unitPrice) * itemScaleFactor);
+        const qty = Math.max(1, parseInt(String(it.quantity), 10) || 1);
+        const exactLineTotal = Number((Number(it.unitPrice || 0) * qty * itemScaleFactor).toFixed(2));
+        const unitPriceRounded = Number((Number(it.unitPrice || 0) * itemScaleFactor).toFixed(2));
 
-        return {
-          title: title,
-          quantity: parseInt(it.quantity) || 1,
-          unit_price: finalPriceUYU,
-          currency_id: "UYU"
-        };
-      });
+        if (exactLineTotal <= 0) continue;
+
+        // If scaling introduces per-unit rounding drift when qty > 1, group the line as qty 1 so sum matches exactly
+        if (qty > 1 && Math.abs(unitPriceRounded * qty - exactLineTotal) >= 0.01) {
+          items.push({
+            title: `${qty}x ${title}`.substring(0, 250),
+            quantity: 1,
+            unit_price: exactLineTotal,
+            currency_id: "UYU"
+          });
+        } else {
+          items.push({
+            title: title.substring(0, 250),
+            quantity: qty,
+            unit_price: unitPriceRounded,
+            currency_id: "UYU"
+          });
+        }
+      }
 
       // Add shippingCost directly if it exists in the secured order record
       if (order.shippingCost && Number(order.shippingCost) > 0) {
         items.push({
           title: "Costo de Envío",
           quantity: 1,
-          unit_price: Math.round(Number(order.shippingCost)),
+          unit_price: Number(Number(order.shippingCost).toFixed(2)),
           currency_id: "UYU"
         });
       }
@@ -12849,9 +13054,35 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         items.push({
           title: `Recargo por Pago Online / Tarjeta (${(settings as any).mercadopagoSurchargePercent || 0}%)`,
           quantity: 1,
-          unit_price: Math.round(surcharge),
+          unit_price: Number(surcharge.toFixed(2)),
           currency_id: "UYU"
         });
+      }
+
+      // Guarantee exact sum parity with serverTotal to prevent cent drift
+      const itemsSum = Number(items.reduce((acc, item) => acc + item.unit_price * item.quantity, 0).toFixed(2));
+      const totalDiff = Number((expectedTotal - itemsSum).toFixed(2));
+      if (items.length === 0 || Math.abs(totalDiff) >= 0.01) {
+        const adjustable = items.find((item) => item.quantity === 1 && item.unit_price + totalDiff > 0);
+        if (adjustable) {
+          adjustable.unit_price = Number((adjustable.unit_price + totalDiff).toFixed(2));
+        } else if (totalDiff > 0) {
+          items.push({
+            title: "Ajuste total del pedido",
+            quantity: 1,
+            unit_price: totalDiff,
+            currency_id: "UYU"
+          });
+        } else {
+          // Fallback to single exact-total summary line if negative adjustment cannot be applied safely
+          items.length = 0;
+          items.push({
+            title: `Pedido #${String(orderId).substring(0, 6).toUpperCase()} - ${(settings.siteTitle || "Ventas Juem")}`.substring(0, 250),
+            quantity: 1,
+            unit_price: Number(expectedTotal.toFixed(2)),
+            currency_id: "UYU"
+          });
+        }
       }
 
       // Extract the external host and protocol
@@ -12882,20 +13113,36 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const baseUrl = `${protocol}://${host}`;
       const isHttps = baseUrl.startsWith("https://");
 
+      const encodedOrderId = encodeURIComponent(String(orderId));
+      const cleanPayerEmail = order.customerEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(order.customerEmail).trim())
+        ? String(order.customerEmail).trim()
+        : undefined;
+
       const mpPayload: any = {
         items: items,
-        external_reference: orderId, // Crucial backlink correlation
+        external_reference: String(orderId), // Crucial backlink correlation
+        metadata: {
+          order_id: String(orderId)
+        },
         back_urls: {
-          success: `${baseUrl}/api/payments/mercadopago/feedback?status=success&orderId=${orderId}&promo=${encodeURIComponent(appliedPromo || "")}`,
-          failure: `${baseUrl}/api/payments/mercadopago/feedback?status=failure&orderId=${orderId}`,
-          pending: `${baseUrl}/api/payments/mercadopago/feedback?status=pending&orderId=${orderId}`
+          success: `${baseUrl}/api/payments/mercadopago/feedback?status=success&orderId=${encodedOrderId}&promo=${encodeURIComponent(appliedPromo || "")}`,
+          failure: `${baseUrl}/api/payments/mercadopago/feedback?status=failure&orderId=${encodedOrderId}`,
+          pending: `${baseUrl}/api/payments/mercadopago/feedback?status=pending&orderId=${encodedOrderId}`
         },
         statement_descriptor: (settings.siteTitle || "Ventas Juem").substring(0, 16)
       };
 
-      // Mercado Pago only permits auto_return if all back_urls use a secure HTTPS protocol without custom port
-      if (isHttps && !host.includes(":")) {
+      if (order.customerName || cleanPayerEmail) {
+        mpPayload.payer = {
+          ...(order.customerName ? { name: String(order.customerName).substring(0, 100) } : {}),
+          ...(cleanPayerEmail ? { email: cleanPayerEmail } : {})
+        };
+      }
+
+      // Mercado Pago only permits auto_return and webhook notification_url on public HTTPS domains
+      if (isHttps && !isLocal && !host.includes(":")) {
         mpPayload.auto_return = "approved";
+        mpPayload.notification_url = `${baseUrl}/api/payments/mercadopago/webhook`;
       }
 
       console.log("Creando preferencia Mercado Pago segura con SDK oficial:", JSON.stringify(mpPayload, null, 2));
@@ -12904,27 +13151,44 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const preference = new Preference(mpClient);
       const resData = await preference.create({ body: mpPayload });
 
+      const isTestToken = accessToken.startsWith("TEST-");
+      const chosenInitPoint = isTestToken ? (resData.sandbox_init_point || resData.init_point) : resData.init_point;
+
       res.json({ 
         success: true, 
         preferenceId: resData.id, 
-        initPoint: resData.init_point,
+        initPoint: chosenInitPoint,
         sandboxInitPoint: resData.sandbox_init_point 
       });
 
     } catch (err: any) {
-      console.error("Excepción en creación de preferencia:", err);
-      res.status(500).json({ success: false, message: "Error interno del servidor.", error: err.message });
+      const mpCauseDetail = Array.isArray(err?.cause) ? err.cause.map((c: any) => c.description || c.code).filter(Boolean).join(", ") : "";
+      console.error("Excepción en creación de preferencia:", err?.message || err, mpCauseDetail);
+      res.status(500).json({
+        success: false,
+        message: "No se pudo iniciar la pasarela de Mercado Pago.",
+        detail: mpCauseDetail || err?.message || "Verifica las credenciales configuradas."
+      });
     }
   });
 
   // GET fallback redirect page after Mercado Pago redirect
   app.get("/api/payments/mercadopago/feedback", async (req, res) => {
-    // Extract query parameters
-    const paymentId = (req.query.payment_id || req.query.collection_id || "") as string;
-    const orderId = (req.query.orderId || req.query.external_reference || "") as string;
-    const promo = (req.query.promo || "") as string;
+    const escapeHtmlText = (val: string) =>
+      String(val || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#x27;");
 
-    const settings = currentStoreState.settings;
+    const rawPaymentId = String(req.query.payment_id || req.query.collection_id || "").trim();
+    const paymentId = /^\d+$/.test(rawPaymentId) ? rawPaymentId : "";
+    let orderId = String(req.query.orderId || req.query.external_reference || "").trim();
+    const promo = String(req.query.promo || "").trim();
+
+    const officialState = await getDbState().catch(() => currentStoreState);
+    const settings = (officialState?.settings || currentStoreState.settings || {}) as any;
     const siteTitle = settings.siteTitle || "Ventas Juem";
     const whatsappNum = settings.whatsappNumber || "";
     const cleanPhone = whatsappNum.replace(/[^0-9]/g, "");
@@ -12937,7 +13201,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     const accessToken = settings.mercadopagoAccessToken?.trim() || process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
 
     let parsedMP: any = null;
-    if (paymentId && paymentId !== "null" && accessToken) {
+    if (paymentId && accessToken) {
       try {
         console.log(`[Seguridad] Consultando transacción real ${paymentId} en pasarela Mercado Pago con SDK oficial.`);
         const mpClient = new MercadoPagoConfig({ accessToken });
@@ -12945,30 +13209,46 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         const mpPaymentData = await payment.get({ id: paymentId });
         parsedMP = parseMercadoPagoPayment(mpPaymentData);
 
-        const verifiedStatus = mpPaymentData.status; // 'approved', 'pending', 'in_process', 'rejected', 'refunded', 'cancelled'
-        verifiedPaymentAmount = mpPaymentData.transaction_amount || 0;
-        console.log(`[Seguridad] Pasarela confirmó estado real del pago: ${verifiedStatus} (Monto: $${verifiedPaymentAmount})`);
+        const mpExternalRef = String(mpPaymentData.external_reference || "").trim();
+        if (!orderId && mpExternalRef) {
+          orderId = mpExternalRef;
+        }
 
-        if (verifiedStatus === "approved") {
-          finalOrderState = "pago_aprobado";
-          isApproved = true;
-        } else if (verifiedStatus === "rejected") {
-          finalOrderState = "pago_rechazado";
+        const matchesOrder = !mpExternalRef || !orderId || mpExternalRef === orderId;
+        if (!matchesOrder) {
+          console.warn(`[Seguridad MP] Discrepancia de external_reference: pago ${paymentId} pertenece a '${mpExternalRef}', no a '${orderId}'.`);
         } else {
-          finalOrderState = "pago_pendiente";
+          const verifiedStatus = mpPaymentData.status; // 'approved', 'pending', 'in_process', 'rejected', 'refunded', 'cancelled'
+          verifiedPaymentAmount = mpPaymentData.transaction_amount || 0;
+          console.log(`[Seguridad] Pasarela confirmó estado real del pago: ${verifiedStatus} (Monto: $${verifiedPaymentAmount})`);
+
+          if (verifiedStatus === "approved") {
+            finalOrderState = "pago_aprobado";
+            isApproved = true;
+          } else if (verifiedStatus === "rejected" || verifiedStatus === "cancelled") {
+            finalOrderState = "pago_rechazado";
+          } else {
+            finalOrderState = "pago_pendiente";
+          }
         }
       } catch (mpVerifyError: any) {
         console.error("[Seguridad MP] Excepción al consultar transacción con el SDK:", mpVerifyError);
       }
     } else {
-      console.log(`[Advertencia] No se pudo verificar con pasarela (No hay ID de pago u Token ausente). ID: ${paymentId}`);
+      console.log(`[Advertencia] No se pudo verificar con pasarela (No hay ID de pago válido o Token ausente). ID: ${rawPaymentId}`);
+    }
+
+    // Check if the order was already approved by webhook before feedback ran
+    const preExistingOrder = (officialState?.orders || currentStoreState.orders || []).find((o: any) => String(o.id) === String(orderId));
+    if (!isApproved && preExistingOrder?.status === "pago_aprobado" && String(req.query.status || "") === "success") {
+      isApproved = true;
+      finalOrderState = "pago_aprobado";
     }
 
     // Persist real verified status back to our systems so the merchant never loses order updates!
     if (orderId) {
       try {
         if (isApproved) {
-          // Use our transactional, row-locking safe stock deduction routine
           const result = await approveOrderAndDeductStock(
             orderId, 
             paymentId, 
@@ -12980,10 +13260,11 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             } : undefined
           );
           console.log(`[Feedback Redirect Sinc] Resultado de aprobación de stock para Orden ${orderId}: ${result}`);
-        } else {
+        } else if (finalOrderState === "pago_rechazado" || finalOrderState === "pago_pendiente") {
           const pool = getDbPool();
           if (pool && !dbUnavailable) {
             await pool.query("UPDATE public.orders SET current_status = $1, updated_at = NOW() WHERE id = $2 AND current_status != 'pago_aprobado';", [finalOrderState, orderId]);
+            invalidateDbCache();
             console.log(`[DB Sinc] Pedido ${orderId} actualizado con seguridad a estado pendiente/rechazado: ${finalOrderState}`);
           } else {
             if (currentStoreState.orders) {
@@ -13000,10 +13281,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
         
         // Force state reload
-        const dbState = await getDbState();
+        const dbState = await getDbState(true);
         currentStoreState = dbState;
-
-        // Skip sending pending emails for Mercado Pago as per user instruction (emails only sent when payment is confirmed)
       } catch (dbUpdateError) {
         console.error(`[Error DB Sinc] Falló actualizar pedido ${orderId} tras pago:`, dbUpdateError);
       }
@@ -13011,19 +13290,25 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
     // Recover order details for presentation
     const activeOrders = currentStoreState.orders || [];
-    const orderDetails = activeOrders.find(o => o.id === orderId);
+    const orderDetails = activeOrders.find(o => String(o.id) === String(orderId));
     
     const userName = orderDetails ? orderDetails.customerName : "Cliente";
     const address = orderDetails ? (orderDetails.notes || "Coordinar entrega") : "Coordinar entrega";
     const orderTotal = orderDetails ? orderDetails.total : (verifiedPaymentAmount || 0);
     const shortOrderId = orderId ? orderId.substring(0, 6).toUpperCase() : "Coordinar";
 
+    const safeSiteTitle = escapeHtmlText(siteTitle);
+    const safeUserName = escapeHtmlText(userName);
+    const safeAddress = escapeHtmlText(address);
+    const safeShortOrderId = escapeHtmlText(shortOrderId);
+    const safePaymentId = escapeHtmlText(paymentId);
+
     // Generate WhatsApp text
     let waMessage = `🛒 *COMPRA EXCELENTE POR MERCADO PAGO - ${siteTitle}*\n\n`;
     waMessage += `📦 *Orden N°:* ${shortOrderId}\n`;
     waMessage += `👤 *Cliente:* ${userName}\n`;
     waMessage += `📍 *Dirección de envío:* ${address}\n`;
-    waMessage += `💰 *Total del pedido:* $${orderTotal.toLocaleString("es-AR")}\n`;
+    waMessage += `💰 *Total del pedido:* $${Number(orderTotal).toLocaleString("es-UY")}\n`;
     waMessage += `💳 *Método de Pago:* Mercado Pago Uruguay (${isApproved ? "Aprobado" : "Pendiente de Aprobación"})\n`;
     if (paymentId) {
       waMessage += `🏷️ *Referencia de Pago:* ${paymentId}\n`;
@@ -13043,24 +13328,28 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         <div class="card">
           <div class="icon-success">✓</div>
           <h1>¡Pago Realizado con Éxito!</h1>
-          <p class="subtitle">Tu pago de $${orderTotal.toLocaleString("es-AR")} ha sido procesado, verificado por pasarela y aprobado mediante Mercado Pago Uruguay de forma totalmente segura.</p>
+          <p class="subtitle">Tu pago de $${Number(orderTotal).toLocaleString("es-UY")} ha sido procesado, verificado por pasarela y aprobado mediante Mercado Pago Uruguay de forma totalmente segura.</p>
           
           <div class="summary-box">
-            <p><strong>Pedido ID:</strong> ${shortOrderId}</p>
-            <p><strong>Cliente:</strong> ${userName}</p>
-            <p><strong>Dirección:</strong> ${address}</p>
-            <p><strong>Referencia MP:</strong> ${paymentId}</p>
-            <p><strong>Estado del Pago:</strong> <span style="color: #10b981; font-weight: bold;">VERIFICADO Y CONFIADO ✓</span></p>
+            <p><strong>Pedido ID:</strong> ${safeShortOrderId}</p>
+            <p><strong>Cliente:</strong> ${safeUserName}</p>
+            <p><strong>Dirección:</strong> ${safeAddress}</p>
+            ${safePaymentId ? `<p><strong>Referencia MP:</strong> ${safePaymentId}</p>` : ""}
+            <p><strong>Estado del Pago:</strong> <span style="color: #10b981; font-weight: bold;">VERIFICADO Y CONFIRMADO ✓</span></p>
           </div>
 
           <p class="final-step">Para coordinar el envío de forma inmediata, por favor haz clic en el siguiente botón:</p>
           
-          <a href="${waUrl}" class="action-btn-whatsapp">
-            Notificar Compra por WhatsApp
-          </a>
+          ${cleanPhone ? `<a href="${waUrl}" class="action-btn-whatsapp">Notificar Compra por WhatsApp</a>` : ""}
 
           <a href="/" class="secondary-btn">Volver a la Tienda</a>
         </div>
+        <script>
+          try {
+            localStorage.removeItem("apex_shop_cart");
+            localStorage.setItem("checkout_checkoutStep", "1");
+          } catch (e) {}
+        </script>
       `;
     } else if (finalOrderState === "pago_pendiente") {
       contentHtml = `
@@ -13070,17 +13359,15 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           <p class="subtitle">Tu pago se encuentra en proceso o pendiente de acreditación en Mercado Pago Uruguay.</p>
           
           <div class="summary-box">
-            <p><strong>Pedido ID:</strong> ${shortOrderId}</p>
-            <p><strong>Cliente:</strong> ${userName}</p>
-            <p><strong>Monto:</strong> $${orderTotal.toLocaleString("es-AR")}</p>
+            <p><strong>Pedido ID:</strong> ${safeShortOrderId}</p>
+            <p><strong>Cliente:</strong> ${safeUserName}</p>
+            <p><strong>Monto:</strong> $${Number(orderTotal).toLocaleString("es-UY")}</p>
             <p><strong>Estado del Pago:</strong> <span style="color: #f59e0b; font-weight: bold;">PENDIENTE</span></p>
           </div>
 
           <p class="final-step">Puedes coordinar tu compra con el vendedor notificándola a través de WhatsApp:</p>
           
-          <a href="${waUrl}" class="action-btn-whatsapp" style="background-color: #f59e0b;">
-            Notificar Compra por WhatsApp
-          </a>
+          ${cleanPhone ? `<a href="${waUrl}" class="action-btn-whatsapp" style="background-color: #f59e0b;">Notificar Compra por WhatsApp</a>` : ""}
 
           <a href="/" class="secondary-btn">Volver al Catálogo</a>
         </div>
@@ -13093,12 +13380,12 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           <p class="subtitle">El proceso de pago de Mercado Pago no pudo aprobarse o fue declinado por la tarjeta emisora.</p>
           
           <div class="summary-box">
-            <p><strong>Pedido ID:</strong> ${shortOrderId}</p>
-            <p><strong>Cliente:</strong> ${userName}</p>
-            <p><strong>Estado del Pago:</strong> <span style="color: #ef4444; font-weight: bold;">CON RECHAZO / SIN SALDO</span></p>
+            <p><strong>Pedido ID:</strong> ${safeShortOrderId}</p>
+            <p><strong>Cliente:</strong> ${safeUserName}</p>
+            <p><strong>Estado del Pago:</strong> <span style="color: #ef4444; font-weight: bold;">CON RECHAZO / CANCELADO</span></p>
           </div>
           
-          <a href="/" class="action-btn-retry">Intentar con Otro Método</a>
+          <a href="/checkout" class="action-btn-retry">Intentar con Otro Método</a>
           <a href="/" class="secondary-btn">Volver al Catálogo</a>
         </div>
       `;
@@ -13116,7 +13403,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>Confirmación de Pago - ${siteTitle}</title>
+        <title>Confirmación de Pago - ${safeSiteTitle}</title>
         <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
         <style>
           body {
@@ -13146,6 +13433,19 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             height: 72px;
             background-color: rgb(16, 185, 129, 0.15);
             color: #10b981;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            margin: 0 auto 24px;
+            justify-content: center;
+            font-size: 32px;
+            font-weight: bold;
+          }
+          .icon-pending {
+            width: 72px;
+            height: 72px;
+            background-color: rgb(245, 158, 11, 0.15);
+            color: #f59e0b;
             border-radius: 50%;
             display: flex;
             align-items: center;
@@ -13261,29 +13561,62 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         body: req.body
       });
 
-      let paymentId = "";
-      if (req.body && req.body.data && req.body.data.id) {
-        paymentId = String(req.body.data.id);
-      } else if (req.body && req.body.id && req.body.type === "payment") {
-        paymentId = String(req.body.id);
-      } else if (req.query && req.query.id && (req.query.topic === "payment" || req.query.type === "payment")) {
-        paymentId = String(req.query.id);
-      } else if (req.query && req.query["data.id"]) {
-        paymentId = String(req.query["data.id"]);
-      } else if (req.body && req.body.resource) {
-        const match = req.body.resource.match(/\/payments\/(\d+)/);
-        if (match) paymentId = match[1];
+      const eventType = String(req.body?.type || req.query?.type || req.query?.topic || "").toLowerCase();
+      if (eventType && eventType !== "payment") {
+        console.log(`[MercadoPago Webhook] Evento '${eventType}' no es un pago. Ignorando con 200.`);
+        return res.status(200).json({ success: true, message: `Notification ignored: event type '${eventType}'` });
       }
+
+      let rawPaymentId = "";
+      if (req.body && req.body.data && req.body.data.id) {
+        rawPaymentId = String(req.body.data.id);
+      } else if (req.body && req.body.id && req.body.type === "payment") {
+        rawPaymentId = String(req.body.id);
+      } else if (req.query && req.query.id && (req.query.topic === "payment" || req.query.type === "payment")) {
+        rawPaymentId = String(req.query.id);
+      } else if (req.query && req.query["data.id"]) {
+        rawPaymentId = String(req.query["data.id"]);
+      } else if (req.body && typeof req.body.resource === "string") {
+        const match = req.body.resource.match(/\/payments\/(\d+)/);
+        if (match) rawPaymentId = match[1];
+      }
+
+      const paymentId = /^\d+$/.test(rawPaymentId.trim()) ? rawPaymentId.trim() : "";
 
       // If webhook was sent for something other than a payment (e.g. merchant_order), exit early with 200
       if (!paymentId) {
-        console.log("[MercadoPago Webhook] No se encontró ID de pago en la notificación. Ignorando con éxito.");
+        console.log("[MercadoPago Webhook] No se encontró ID numérico de pago en la notificación. Ignorando con éxito.");
         return res.status(200).json({ success: true, message: "Notification ignored: payment ID not present" });
+      }
+
+      const officialState = await getDbState().catch(() => currentStoreState);
+      const settings = (officialState?.settings || currentStoreState.settings || {}) as any;
+
+      // Optional HMAC-SHA256 webhook signature verification if webhook secret is configured
+      const webhookSecret = settings.mercadopagoWebhookSecret?.trim() || process.env.MERCADOPAGO_WEBHOOK_SECRET?.trim();
+      const xSignature = req.headers["x-signature"] as string | undefined;
+      const xRequestId = req.headers["x-request-id"] as string | undefined;
+      if (webhookSecret && xSignature) {
+        const parts = Object.fromEntries(
+          xSignature.split(",").map((p) => {
+            const [k, ...v] = p.trim().split("=");
+            return [k, v.join("=")];
+          })
+        );
+        const ts = parts.ts || "";
+        const v1 = parts.v1 || "";
+        const dataId = String(req.query["data.id"] || req.body?.data?.id || paymentId);
+        const manifest = `id:${dataId};request-id:${xRequestId || ""};ts:${ts};`;
+        const expectedSig = crypto.createHmac("sha256", webhookSecret).update(manifest).digest("hex");
+        const sigOk = v1.length === expectedSig.length && crypto.timingSafeEqual(Buffer.from(v1, "utf8"), Buffer.from(expectedSig, "utf8"));
+        if (!sigOk) {
+          console.warn(`[MercadoPago Webhook] Firma HMAC inválida para pago ${paymentId}.`);
+          return res.status(401).json({ success: false, message: "Invalid webhook signature" });
+        }
       }
 
       console.log(`[MercadoPago Webhook] Identificando ID de pago recibido: ${paymentId}`);
 
-      const settings = (currentStoreState.settings || {}) as any;
       const accessToken = settings.mercadopagoAccessToken?.trim() || process.env.MERCADOPAGO_ACCESS_TOKEN?.trim();
 
       if (!accessToken) {
@@ -13319,11 +13652,12 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           } : undefined
         );
         console.log(`[MercadoPago Webhook] Resultado de aprobación de stock para Orden ${orderId}: ${result}`);
-      } else if (verifiedStatus === "rejected") {
+      } else if (verifiedStatus === "rejected" || verifiedStatus === "cancelled") {
         // Update order status to rejected securely
         const pool = getDbPool();
         if (pool && !dbUnavailable) {
           await pool.query("UPDATE public.orders SET current_status = 'pago_rechazado', updated_at = NOW() WHERE id = $1 AND current_status != 'pago_aprobado';", [orderId]);
+          invalidateDbCache();
         } else {
           if (currentStoreState.orders) {
             currentStoreState.orders = currentStoreState.orders.map(o => {
@@ -13341,6 +13675,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         const pool = getDbPool();
         if (pool && !dbUnavailable) {
           await pool.query("UPDATE public.orders SET current_status = 'pago_pendiente', updated_at = NOW() WHERE id = $1 AND current_status != 'pago_aprobado';", [orderId]);
+          invalidateDbCache();
         } else {
           if (currentStoreState.orders) {
             currentStoreState.orders = currentStoreState.orders.map(o => {
@@ -13353,22 +13688,21 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           }
         }
         console.log(`[MercadoPago Webhook] Orden ${orderId} actualizada a 'pago_pendiente'.`);
-
-        // Skip sending pending emails for Mercado Pago as per user instruction (emails only sent when payment is confirmed)
       } else {
         console.log(`[MercadoPago Webhook] Estado de pago '${verifiedStatus}' sin acciones necesarias.`);
       }
 
       // Force state refresh
-      const dbState = await getDbState();
+      const dbState = await getDbState(true);
       currentStoreState = dbState;
 
-      // Always return 200 OK to Mercado Pago to stop event notifications stream
+      // Return 200 OK to Mercado Pago to confirm receipt
       res.status(200).json({ success: true, message: "Received and validated successfully" });
     } catch (err: any) {
       console.error("[MercadoPago Webhook Critical Error]", err);
-      // Return 200 with success: false so Mercado Pago stops polling if it's fatal, or tries again for networking
-      res.status(200).json({ success: false, error: err.message || String(err) });
+      // If MP returned 404 (e.g. non-existent or test payment ID), return 200 so it doesn't loop forever; otherwise return 500 so MP retries transient failures
+      const statusCode = err?.status === 404 || err?.statusCode === 404 ? 200 : 500;
+      res.status(statusCode).json({ success: false, error: err?.message || String(err) });
     }
   });
 
@@ -14216,9 +14550,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     // Detales para un producto en específico
     if (segments[0] === "producto" && segments[1]) {
       const prodId = segments[1].toLowerCase();
-      const products = state.products || [];
+      const products = recalculateComboStocks(state.products || []);
       const product = products.find(p => {
-        if (p.active === false || p.paused === true) return false;
+        if (!isServerProductVisibleInStorefront(p)) return false;
         const idMatches = String(p.id).toLowerCase() === prodId;
         const nameSlug = p.name ? generateSlug(p.name) : "";
         const slugMatches = nameSlug && nameSlug === prodId;
@@ -14481,8 +14815,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
 
         // Get matching active products for this category/subcategory (including additional categories & subcategories)
-        const matchingProducts = (state.products || []).filter(p => {
-          if (p.active === false || p.paused === true) return false;
+        const matchingProducts = recalculateComboStocks(state.products || []).filter(p => {
+          if (!isServerProductVisibleInStorefront(p)) return false;
           const inMainCat = (matchedCat && p.categoria_id === matchedCat.id) || 
                             (p.category && (p.category.toLowerCase() === catName.toLowerCase() || generateSlug(p.category) === catSlug));
           const inExtraCat = Array.isArray(p.categorias_adicionales) && matchedCat && p.categorias_adicionales.includes(matchedCat.id);
@@ -14998,16 +15332,15 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       });
 
       // 3. Products mapping (Only active, in-stock, published, non-variant self-referential products)
-      products.forEach(p => {
+      recalculateComboStocks(products).forEach(p => {
         // HTTP 200 OK & Status requirements:
         // Must be active, not paused, not hidden, and have stock available
-        const isWithStock = p.stock !== undefined ? p.stock > 0 : true;
-        const isPublished = p.active !== false && p.paused !== true && (p as any).hidden !== true;
+        const isVisible = isServerProductVisibleInStorefront(p);
         
         // Secondary variants pointing to a parent product must be excluded from sitemap
         const isSecondaryVariant = (p as any).isVariant === true || Boolean((p as any).parentProductId);
         
-        if (isWithStock && isPublished && !isSecondaryVariant && p.name) {
+        if (isVisible && !isSecondaryVariant && p.name) {
           const prodSlug = generateSlug(p.name);
           if (prodSlug) {
             const prodUrl = `${canonicalBase}/producto/${prodSlug}`;
@@ -15067,12 +15400,11 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
       const { products } = sanitizeProductsImages(state.products || []);
       const addedImageUrls = new Set<string>();
-      products.forEach(p => {
-        const isWithStock = p.stock !== undefined ? p.stock > 0 : true;
-        const isPublished = p.active !== false && p.paused !== true && (p as any).hidden !== true;
+      recalculateComboStocks(products).forEach(p => {
+        const isVisible = isServerProductVisibleInStorefront(p);
         const isSecondaryVariant = (p as any).isVariant === true || Boolean((p as any).parentProductId);
         
-        if (isWithStock && isPublished && !isSecondaryVariant && p.imageUrl && p.name) {
+        if (isVisible && !isSecondaryVariant && p.imageUrl && p.name) {
           const prodSlug = generateSlug(p.name);
           if (prodSlug) {
             const prodUrl = `${canonicalBase}/producto/${prodSlug}`;
@@ -15368,8 +15700,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         return res.redirect(301, "/");
       }
       const state = await resolveSeoState();
-      const products = state.products || [];
-      const prod = products.find(p => p.active !== false && p.paused !== true && (String(p.id) === prodQuery || (p.name && generateSlug(p.name) === prodQuery)));
+      const products = recalculateComboStocks(state.products || []);
+      const prod = products.find(p => isServerProductVisibleInStorefront(p) && (String(p.id) === prodQuery || (p.name && generateSlug(p.name) === prodQuery)));
       if (prod && prod.name) {
         const prodSlug = generateSlug(prod.name);
         return res.redirect(301, `/producto/${prodSlug}`);
@@ -15384,9 +15716,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const state = await resolveSeoState();
       if (pathSegments[0] === "producto" && pathSegments[1]) {
         const prodParam = pathSegments[1].toLowerCase();
-        const products = state.products || [];
+        const products = recalculateComboStocks(state.products || []);
         const matchedProd = products.find(p => {
-          if (p.active === false || p.paused === true) return false;
+          if (!isServerProductVisibleInStorefront(p)) return false;
           if (String(p.id).toLowerCase() === prodParam) return true;
           const proper = p.name ? generateSlug(p.name) : "";
           if (proper && proper === prodParam) return true;

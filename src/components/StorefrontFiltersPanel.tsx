@@ -50,13 +50,13 @@ export default function StorefrontFiltersPanel({
             store.settings.themeMode === "dark"
               ? "bg-zinc-950/40 border-zinc-900"
               : "bg-slate-50/50 border-slate-200"
-          } grid grid-cols-1 sm:grid-cols-2 gap-6`}
+          }`}
         >
           <div>
             <h2 className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-3">
               Ordenar por
             </h2>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {sortOptions.map((option) => (
                 <button
                   key={option.id}
@@ -72,25 +72,6 @@ export default function StorefrontFiltersPanel({
                   {option.label}
                 </button>
               ))}
-            </div>
-          </div>
-
-          <div className="flex flex-col justify-center">
-            <h2 className="text-[10px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-3 font-semibold">
-              Disponibilidad
-            </h2>
-            <div className="block">
-              <label className="inline-flex items-center gap-2 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={onlyInStock}
-                  onChange={(e) => setOnlyInStock(e.target.checked)}
-                  className="rounded border-zinc-300 dark:border-zinc-800 text-indigo-600 focus:ring-indigo-550 h-4 w-4 pointer-events-auto cursor-pointer"
-                />
-                <span className="text-xs font-bold text-zinc-700 dark:text-zinc-300">
-                  Mostrar solo productos con Stock disponible
-                </span>
-              </label>
             </div>
           </div>
         </div>
@@ -162,32 +143,6 @@ export default function StorefrontFiltersPanel({
                     {option.label}
                   </button>
                 ))}
-              </div>
-            </div>
-
-            <div className="space-y-3">
-              <h2 className="text-[10px] font-extrabold uppercase tracking-widest text-[#D4A55A]">
-                Disponibilidad
-              </h2>
-              <div className="flex items-center justify-between p-3.5 rounded-2xl border border-zinc-150 dark:border-zinc-900 bg-zinc-50/50 dark:bg-zinc-900/10">
-                <div className="flex flex-col gap-0.5">
-                  <span className="text-xs font-bold">Solo con Stock disponible</span>
-                  <span className="text-[10px] text-zinc-400 font-medium whitespace-nowrap">
-                    Ocultar productos agotados
-                  </span>
-                </div>
-                <button
-                  onClick={() => setOnlyInStock(!onlyInStock)}
-                  className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer outline-none ${
-                    onlyInStock ? "bg-indigo-600 dark:bg-[#D4A55A]" : "bg-zinc-300 dark:bg-zinc-800"
-                  }`}
-                >
-                  <span
-                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform duration-200 ${
-                      onlyInStock ? "translate-x-6" : "translate-x-1"
-                    }`}
-                  />
-                </button>
               </div>
             </div>
 

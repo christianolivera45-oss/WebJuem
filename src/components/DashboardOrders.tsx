@@ -179,7 +179,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": `Bearer ${authToken || localStorage.getItem("juem_admin_token") || ""}`
+          "Authorization": `Bearer ${authToken || localStorage.getItem("apex_admin_token") || ""}`
         }
       });
       const data = await res.json();

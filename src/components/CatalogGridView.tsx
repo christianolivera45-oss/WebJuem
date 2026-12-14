@@ -1,6 +1,6 @@
 import { Suspense, useMemo, useCallback, useEffect, useRef } from "react";
 import { Sliders, Grid, List, ChevronLeft, ChevronRight, ShoppingBag } from "lucide-react";
-import { Product, ShopState, getProductAvailableStock } from "../types";
+import { Product, ShopState, isProductInStock } from "../types";
 import ProductCard from "./ProductCard";
 import { calculateRelevance, SUBCATEGORIES_MAP, SUBCATEGORY_KEYWORDS } from "../utils/searchHelpers";
 import { lazyWithRetry } from "../utils/lazyWithRetry";
@@ -74,7 +74,7 @@ export default function CatalogGridView({
 
   const filteredProducts = useMemo(() => {
     return displayProducts.filter((p) => {
-      if (p.paused || p.active === false) return false;
+      if (p.paused || p.active === false || !isProductInStock(p)) return false;
 
       let matchesSearch = true;
       if (searchQuery.trim().length > 0) {
@@ -119,14 +119,9 @@ export default function CatalogGridView({
         }
       }
 
-      if (onlyInStock) {
-        const realStock = getProductAvailableStock(p);
-        if (realStock <= 0) return false;
-      }
-
       return matchesSearch && matchesCategory;
     });
-  }, [displayProducts, searchQuery, store.dbCategories, store.dbSubcategories, selectedCategory, selectedSubcategory, onlyInStock]);
+  }, [displayProducts, searchQuery, store.dbCategories, store.dbSubcategories, selectedCategory, selectedSubcategory]);
 
   const sortedProducts = useMemo(() => {
     return [...filteredProducts].sort((a, b) => {

@@ -1426,7 +1426,7 @@ export default function Checkout({
   const finalShippingCost = (hasFreeShipping || checkoutStep === 1) ? 0 : getBaseShippingCost();
 
   const baseTotalUYU = Math.max(0, subtotalUYU - discountAmountUYU + finalShippingCost);
-  const mercadopagoSurchargePercent = Number(settings.mercadopagoSurchargePercent || 0);
+  const mercadopagoSurchargePercent = Number(String(settings.mercadopagoSurchargePercent || 0).replace(",", ".")) || 0;
   const mercadopagoSurchargeAmount = (paymentMethod === "mercadopago" && mercadopagoSurchargePercent > 0)
     ? Math.round((subtotalUYU - discountAmountUYU + finalShippingCost) * mercadopagoSurchargePercent / 100)
     : 0;
@@ -1757,7 +1757,7 @@ export default function Checkout({
           discountAmount: discountAmountUYU,
           shippingCost: finalShippingCost,
           total: totalUYU,
-          couponCode: appliedDiscount > 0 ? promoCode.toUpperCase() : undefined,
+          couponCode: (promoStatus === "success" && appliedCoupon) ? appliedCoupon.code : (appliedDiscount > 0 ? promoCode.trim().toUpperCase() : undefined),
           notes: `${
             shippingType === "pickup" 
               ? "Retiro en Local de la Empresa" 
@@ -1790,7 +1790,7 @@ export default function Checkout({
               address: `${shippingType === "pickup" ? "Retiro en Empresa" : "Envío a Domicilio: " + finalShippingAddress} | Tel: ${compiledUserInformation.phone} | ${compiledUserInformation.rut}`
             },
             discountPercent: appliedDiscount,
-            appliedPromo: appliedDiscount > 0 ? promoCode.toUpperCase() : "",
+            appliedPromo: (promoStatus === "success" && appliedCoupon) ? appliedCoupon.code : (appliedDiscount > 0 ? promoCode.trim().toUpperCase() : ""),
             orderId: serverOrderId
           })
         });
@@ -1833,7 +1833,7 @@ export default function Checkout({
           // Send to official secure payment gateway
           window.location.href = data.initPoint;
         } else {
-          const detailMsg = data.detail ? `${data.message} Detalles: ${data.detail}` : (data.message || "Error al iniciar el pago con Mercado Pago.");
+          const detailMsg = data.detail ? `${data.message} (${data.detail})` : (data.message || "Error al iniciar el pago con Mercado Pago.");
           setErrorMessage(detailMsg);
           setIsProcessing(false);
         }
@@ -3649,7 +3649,13 @@ export default function Checkout({
                   </div>
 
                   {promoStatus === "success" && (
-                    <p className="text-[11px] text-emerald-400 font-semibold mb-3">✔️ ¡Descuento de {appliedDiscount}% aplicado con éxito!</p>
+                    <p className="text-[11px] text-emerald-400 font-semibold mb-3">
+                      {appliedCoupon?.discount_type === "free_shipping"
+                        ? "✔️ ¡Envío gratis aplicado con éxito!"
+                        : appliedCoupon?.discount_type === "fixed"
+                          ? `✔️ ¡Descuento de $${appliedCoupon.discount_amount || 0} UYU aplicado con éxito!`
+                          : `✔️ ¡Descuento de ${appliedDiscount}% aplicado con éxito!`}
+                    </p>
                   )}
                   {promoStatus === "invalid" && (
                     <p className="text-[11px] text-red-450 font-semibold mb-3">❌ Código de cupón no válido o inactivo.</p>

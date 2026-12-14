@@ -120,7 +120,7 @@ export default function ProductDetails({
 
   // Filter related products
   let relatedProducts = allProducts
-    ? allProducts.filter((p) => p.id !== product.id && p.active !== false && p.paused !== true && (
+    ? allProducts.filter((p) => p.id !== product.id && p.active !== false && p.paused !== true && isProductInStock(p) && (
         String(p.categoria_id) === String(product.categoria_id) || 
         p.category?.toLowerCase() === product.category?.toLowerCase()
       ))
@@ -129,7 +129,7 @@ export default function ProductDetails({
   if (relatedProducts.length < 4 && allProducts) {
     const ids = new Set(relatedProducts.map(p => p.id));
     const extra = allProducts.filter(
-      (p) => p.id !== product.id && p.active !== false && p.paused !== true && !ids.has(p.id)
+      (p) => p.id !== product.id && p.active !== false && p.paused !== true && isProductInStock(p) && !ids.has(p.id)
     );
     relatedProducts = [...relatedProducts, ...extra].slice(0, 4);
   }
