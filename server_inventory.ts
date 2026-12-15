@@ -71,6 +71,7 @@ export function getMovementTypeLabel(type: string): string {
     case "ajuste_negativo": return "Ajuste Negativo (-)";
     case "inventario_fisico": return "Conteo de Inventario Físico";
     case "anulacion": return "Anulación / Reversión";
+    case "devolucion_cliente": return "Devolución de Cliente";
     case "otro": return "Otro Movimiento";
     default: return type;
   }
@@ -110,6 +111,24 @@ export async function initInventoryMovementsTable(pool: pg.Pool): Promise<void> 
         estado VARCHAR(50) DEFAULT 'confirmada'
       );
 
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS sku VARCHAR(100);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS product_name TEXT;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS variant_name TEXT;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS stock_anterior INTEGER DEFAULT 0;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS stock_posterior INTEGER DEFAULT 0;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS sucursal_origen VARCHAR(50);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS sucursal_destino VARCHAR(50);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS usuario VARCHAR(100);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS referencia_tipo VARCHAR(50);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS referencia_id VARCHAR(100);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS referencia_numero VARCHAR(100);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS entidad_asociada VARCHAR(255);
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS costo_unitario NUMERIC(10, 2) DEFAULT 0.00;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS precio_unitario NUMERIC(10, 2) DEFAULT 0.00;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS motivo TEXT;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS observaciones TEXT;
+      ALTER TABLE public.inventory_movements ADD COLUMN IF NOT EXISTS estado VARCHAR(50) DEFAULT 'confirmada';
+
       CREATE INDEX IF NOT EXISTS idx_inventory_product ON public.inventory_movements (product_id);
       CREATE INDEX IF NOT EXISTS idx_inventory_variant ON public.inventory_movements (variant_id);
       CREATE INDEX IF NOT EXISTS idx_inventory_sku ON public.inventory_movements (sku);
@@ -127,7 +146,8 @@ export async function initInventoryMovementsTable(pool: pg.Pool): Promise<void> 
  */
 export async function recordInventoryMovement(
   clientOrPool: pg.Pool | pg.PoolClient,
-  data: MovementRecordData
+  data: MovementRecordData,
+  options?: { throwOnError?: boolean }
 ): Promise<string> {
   const movementId = crypto.randomUUID();
   try {
@@ -178,6 +198,9 @@ export async function recordInventoryMovement(
     return res.rows[0]?.id || movementId;
   } catch (err) {
     console.error("[Inventory Traceability] Error guardando movimiento de inventario:", err);
+    if (options?.throwOnError) {
+      throw err;
+    }
     return movementId;
   }
 }

@@ -63,6 +63,15 @@ export interface OrderFinancialBreakdown {
   isMontevideo: boolean;
   franquiciaTotal: number;
   juemTotal: number;
+  hasReturns: boolean;
+  isTotalReturn: boolean;
+  isPartialReturn: boolean;
+  refundedProductAmount: number;
+  refundedShippingAmount: number;
+  extraReturnShippingCost: number;
+  damagedMerchandiseCost: number;
+  nonRefundedPlatformFees: number;
+  returnedUnitsCount: number;
 }
 
 export interface InventoryMetrics {
@@ -86,6 +95,57 @@ export interface InventoryMetrics {
 
 export function isMercadoLibreChannel(canal?: string | null): boolean {
   return (canal || "").toLowerCase().trim() === "mercado libre";
+}
+
+export function isFinancialActiveStatus(status?: string | null): boolean {
+  return status === "pago_aprobado" || status === "pedido_reembolsado";
+}
+
+export function isReturnedOrder(order?: Pick<Order, "status" | "returnStatus" | "returns"> | null): boolean {
+  if (!order) return false;
+  return (
+    order.status === "pedido_reembolsado" ||
+    order.returnStatus === "total" ||
+    order.returnStatus === "parcial" ||
+    (Array.isArray(order.returns) && order.returns.length > 0)
+  );
+}
+
+export function getOrderReturnedQtyByIndex(
+  order: Pick<Order, "items" | "returns">
+): number[] {
+  const items = order.items || [];
+  const returnedPerIdx = items.map(() => 0);
+  const returns = order.returns || [];
+
+  for (const ret of returns) {
+    for (const rItem of ret.items || []) {
+      const qtyRet = Math.max(0, Number(rItem.quantityReturned) || 0);
+      if (qtyRet <= 0) continue;
+
+      let matchedIdx = -1;
+      if (rItem.orderItemId) {
+        matchedIdx = items.findIndex(it => it.id && String(it.id) === String(rItem.orderItemId));
+      }
+      if (matchedIdx === -1 && rItem.orderItemIndex !== undefined && items[rItem.orderItemIndex]) {
+        matchedIdx = rItem.orderItemIndex;
+      }
+      if (matchedIdx === -1) {
+        matchedIdx = items.findIndex(it =>
+          String(it.productId || "") === String(rItem.productId || "") &&
+          String(it.variantId || "") === String(rItem.variantId || "") &&
+          String(it.sizeSelected || "").trim().toLowerCase() === String(rItem.sizeSelected || "").trim().toLowerCase() &&
+          String(it.colorSelected || "").trim().toLowerCase() === String(rItem.colorSelected || "").trim().toLowerCase()
+        );
+      }
+      if (matchedIdx !== -1) {
+        const maxQty = Math.max(1, Number(items[matchedIdx].quantity) || 1);
+        returnedPerIdx[matchedIdx] = Math.min(maxQty, returnedPerIdx[matchedIdx] + qtyRet);
+      }
+    }
+  }
+
+  return returnedPerIdx;
 }
 
 export function buildProductLookup(
@@ -254,34 +314,100 @@ export function resolveOrderItemUnitCost(
 export function calculateOrderFinancials(
   order: Pick<
     Order,
-    "subtotal" | "discountAmount" | "surchargeAmount" | "shippingCost" | "mlShippingFee" | "total" | "canal" | "paymentFee" | "depositoOrigen" | "items"
+    | "subtotal"
+    | "discountAmount"
+    | "surchargeAmount"
+    | "shippingCost"
+    | "mlShippingFee"
+    | "total"
+    | "canal"
+    | "paymentFee"
+    | "depositoOrigen"
+    | "items"
+    | "status"
+    | "returnStatus"
+    | "returns"
   >,
   lookup: ProductLookupMap
 ): OrderFinancialBreakdown {
   const productSalesGross = Number(order.subtotal || 0);
   const discountAmount = Number(order.discountAmount || 0);
   const surchargeAmount = Number(order.surchargeAmount || 0);
-  const productSalesNet = Math.max(0, Number((productSalesGross - discountAmount + surchargeAmount).toFixed(2)));
-  const shippingCost = Number(order.shippingCost || 0);
-  const grossTotal = Number(order.total ?? (productSalesNet + shippingCost));
+  const origProductSalesNet = Math.max(0, Number((productSalesGross - discountAmount + surchargeAmount).toFixed(2)));
+  const origShippingCost = Number(order.shippingCost || 0);
 
   const isML = isMercadoLibreChannel(order.canal);
-  const mlShippingFee = isML ? Math.max(0, Number(Number(order.mlShippingFee || 0).toFixed(2))) : 0;
+  const origMlShippingFee = isML ? Math.max(0, Number(Number(order.mlShippingFee || 0).toFixed(2))) : 0;
+  const origPaymentFee = Number(Number(order.paymentFee || 0).toFixed(2));
 
-  let cmv = 0;
-  let comisionML = 0;
+  const returnsList = Array.isArray(order.returns) ? order.returns : [];
+  const isTotalReturn = order.status === "pedido_reembolsado" || order.returnStatus === "total";
+  const hasReturns = isTotalReturn || order.returnStatus === "parcial" || returnsList.length > 0;
+  const isPartialReturn = hasReturns && !isTotalReturn;
+
+  let refundedProductAmount = 0;
+  let refundedShippingAmount = 0;
+  let extraReturnShippingCost = 0;
+  let damagedMerchandiseCost = 0;
+  let refundedCommissionTotal = 0;
+  let refundedMlShippingTotal = 0;
+  let refundedPaymentFeeTotal = 0;
+
+  for (const r of returnsList) {
+    refundedProductAmount += Math.max(0, Number(r.refundedProductAmount || 0));
+    refundedShippingAmount += Math.max(0, Number(r.refundedShippingAmount || 0));
+    extraReturnShippingCost += Math.max(0, Number(r.extraReturnShippingCost || 0));
+    damagedMerchandiseCost += Math.max(0, Number(r.damagedMerchandiseCost || 0));
+    refundedCommissionTotal += Math.max(0, Number(r.refundedCommissionAmount || 0));
+    refundedMlShippingTotal += Math.max(0, Number(r.refundedMlShippingFeeAmount || 0));
+    refundedPaymentFeeTotal += Math.max(0, Number(r.refundedPaymentFeeAmount || 0));
+  }
+
+  if (isTotalReturn && returnsList.length === 0) {
+    refundedProductAmount = origProductSalesNet;
+    refundedShippingAmount = origShippingCost;
+  } else {
+    refundedProductAmount = Math.min(origProductSalesNet, Number(refundedProductAmount.toFixed(2)));
+    refundedShippingAmount = Math.min(origShippingCost, Number(refundedShippingAmount.toFixed(2)));
+  }
+  extraReturnShippingCost = Number(extraReturnShippingCost.toFixed(2));
+  damagedMerchandiseCost = Number(damagedMerchandiseCost.toFixed(2));
+
+  const productSalesNet = isTotalReturn
+    ? 0
+    : Math.max(0, Number((origProductSalesNet - refundedProductAmount).toFixed(2)));
+  const shippingCost = isTotalReturn
+    ? 0
+    : Math.max(0, Number((origShippingCost - refundedShippingAmount).toFixed(2)));
+  const grossTotal = isTotalReturn
+    ? 0
+    : (hasReturns
+        ? Number((productSalesNet + shippingCost).toFixed(2))
+        : Number(order.total ?? (origProductSalesNet + origShippingCost)));
+
+  const returnedQtyByIdx = hasReturns ? getOrderReturnedQtyByIndex(order) : [];
+
+  let cmvRemaining = 0;
+  let origComisionML = 0;
   let missingCostItemsCount = 0;
   let unitsCount = 0;
+  let returnedUnitsCount = 0;
 
-  for (const item of order.items || []) {
-    const qty = Math.max(1, Number(item.quantity) || 1);
-    unitsCount += qty;
+  const itemsList = order.items || [];
+  for (let i = 0; i < itemsList.length; i++) {
+    const item = itemsList[i];
+    const origQty = Math.max(1, Number(item.quantity) || 1);
+    const retQty = isTotalReturn ? origQty : Math.min(origQty, returnedQtyByIdx[i] || 0);
+    const remQty = Math.max(0, origQty - retQty);
+
+    returnedUnitsCount += retQty;
+    unitsCount += remQty;
 
     const costInfo = resolveOrderItemUnitCost(item, lookup);
-    if (costInfo.isMissingCost) {
+    if (remQty > 0 && costInfo.isMissingCost) {
       missingCostItemsCount += 1;
     }
-    cmv += qty * costInfo.unitCost;
+    cmvRemaining += remQty * costInfo.unitCost;
 
     if (isML) {
       const prod = item.productId ? lookup.get(String(item.productId)) : undefined;
@@ -289,20 +415,31 @@ export function calculateOrderFinancials(
         item.comisionML !== undefined && item.comisionML !== null
           ? Number(item.comisionML)
           : Number(prod?.comisionML || 0);
-      comisionML += qty * commUnit;
+      origComisionML += origQty * commUnit;
     }
   }
 
-  cmv = Number(cmv.toFixed(2));
-  comisionML = Number(comisionML.toFixed(2));
-  const paymentFee = Number(Number(order.paymentFee || 0).toFixed(2));
-  const totalCommissions = Number((comisionML + paymentFee).toFixed(2));
+  const cmv = Number((cmvRemaining + damagedMerchandiseCost).toFixed(2));
+  origComisionML = Number(origComisionML.toFixed(2));
 
-  const netAfterCommissions = Number((productSalesNet - totalCommissions - mlShippingFee).toFixed(2));
-  const mlNetTotal = isML ? Number((productSalesNet - comisionML - mlShippingFee + shippingCost).toFixed(2)) : null;
+  // Platform fees remain charged unless explicitly refunded by platform (Mercado Libre retains all charged fees)
+  const comisionML = Math.max(0, Number((origComisionML - refundedCommissionTotal).toFixed(2)));
+  const mlShippingFee = Math.max(0, Number((origMlShippingFee - refundedMlShippingTotal).toFixed(2)));
+  const paymentFee = Math.max(0, Number((origPaymentFee - refundedPaymentFeeTotal).toFixed(2)));
+  const totalCommissions = Number((comisionML + paymentFee).toFixed(2));
+  const nonRefundedPlatformFees = Number((comisionML + mlShippingFee + paymentFee).toFixed(2));
+
+  const netAfterCommissions = Number(
+    (productSalesNet - totalCommissions - mlShippingFee - extraReturnShippingCost).toFixed(2)
+  );
+  const mlNetTotal = isML
+    ? Number((productSalesNet - comisionML - mlShippingFee - extraReturnShippingCost + shippingCost).toFixed(2))
+    : null;
 
   const grossProfit = Number((productSalesNet - cmv).toFixed(2));
-  const netOperatingProfit = Number((productSalesNet - cmv - totalCommissions - mlShippingFee).toFixed(2));
+  const netOperatingProfit = Number(
+    (productSalesNet - cmv - totalCommissions - mlShippingFee - extraReturnShippingCost).toFixed(2)
+  );
 
   const isMontevideo = (order.depositoOrigen || "Pinamar") === "Montevideo";
   const franquiciaTotal = isMontevideo
@@ -333,7 +470,16 @@ export function calculateOrderFinancials(
     netOperatingProfit,
     isMontevideo,
     franquiciaTotal,
-    juemTotal
+    juemTotal,
+    hasReturns,
+    isTotalReturn,
+    isPartialReturn,
+    refundedProductAmount,
+    refundedShippingAmount,
+    extraReturnShippingCost,
+    damagedMerchandiseCost,
+    nonRefundedPlatformFees,
+    returnedUnitsCount
   };
 }
 

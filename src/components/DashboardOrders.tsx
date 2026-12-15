@@ -6,9 +6,13 @@ import {
   buildProductLookup,
   calculateOrderFinancials,
   computeComboCostFromLookup,
+  getOrderReturnedQtyByIndex,
+  isFinancialActiveStatus,
   isMercadoLibreChannel,
+  isReturnedOrder,
   resolveOrderItemUnitCost
 } from "../utils/finance";
+import { OrderReturnModal } from "./OrderReturnModal";
 import { 
   Search, 
   Clock, 
@@ -39,6 +43,7 @@ import {
   Handshake,
   Scale,
   RefreshCw,
+  RotateCcw,
   Copy,
   Check
 } from "lucide-react";
@@ -50,6 +55,7 @@ interface DashboardOrdersProps {
   onDeleteOrder: (id: string) => Promise<void>;
   onOrderCreated?: (newOrder: Order) => void;
   onOrderUpdated?: (updatedOrder: Order) => void;
+  onOrderReturnProcessed?: (payload: { order?: Order; state?: ShopState; message?: string }) => void;
   onRefreshStore?: () => Promise<void>;
   initialStatusFilter?: string;
   initialExpandedOrderId?: string | null;
@@ -72,6 +78,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
   onDeleteOrder,
   onOrderCreated,
   onOrderUpdated,
+  onOrderReturnProcessed,
   onRefreshStore,
   initialStatusFilter,
   initialExpandedOrderId,
@@ -164,6 +171,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [isDeletingLoading, setIsDeletingLoading] = useState<string | null>(null);
+  const [returnModalOrder, setReturnModalOrder] = useState<Order | null>(null);
 
   // Mercado Pago on-demand sync state
   const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
@@ -235,13 +243,31 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
       paymentFee: b.paymentFee,
       missingCostItemsCount: b.missingCostItemsCount,
       franquiciaTotal: b.franquiciaTotal,
-      juemTotal: b.juemTotal
+      juemTotal: b.juemTotal,
+      hasReturns: b.hasReturns,
+      isTotalReturn: b.isTotalReturn,
+      isPartialReturn: b.isPartialReturn,
+      refundedProductAmount: b.refundedProductAmount,
+      extraReturnShippingCost: b.extraReturnShippingCost,
+      nonRefundedPlatformFees: b.nonRefundedPlatformFees,
+      damagedMerchandiseCost: b.damagedMerchandiseCost,
+      returnedUnitsCount: b.returnedUnitsCount
     };
   };
 
-  // Metrics (computed over ALL APPROVED sales, memoized)
+  // Metrics (computed over all financially active orders: approved + refunded/returned so non-refunded ML fees remain accounted)
   const approvedOrders = React.useMemo(
     () => orders.filter(o => o.status === "pago_aprobado"),
+    [orders]
+  );
+
+  const financialOrders = React.useMemo(
+    () => orders.filter(o => isFinancialActiveStatus(o.status)),
+    [orders]
+  );
+
+  const totalReturnedCount = React.useMemo(
+    () => orders.filter(o => isReturnedOrder(o)).length,
     [orders]
   );
 
@@ -256,7 +282,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     let gan = 0;
     let franq = 0;
     let juem = 0;
-    for (const o of approvedOrders) {
+    for (const o of financialOrders) {
       const b = orderFinancialsMap.get(o.id) || calculateOrderFinancials(o, productLookup);
       fact += b.productSalesNet;
       gan += b.netOperatingProfit;
@@ -270,7 +296,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
       totalFranquicia: franq,
       totalJuem: juem
     };
-  }, [approvedOrders, orderFinancialsMap, productLookup]);
+  }, [approvedOrders.length, financialOrders, orderFinancialsMap, productLookup]);
 
   // MONTHLY METRICS CALCULATIONS (Selected Month & Year)
   const monthNames = [
@@ -295,8 +321,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     });
     seen.add(curKey);
 
-    // Scan approved orders
-    for (const o of approvedOrders) {
+    // Scan financially active orders
+    for (const o of financialOrders) {
       if (!o.createdAt) continue;
       const d = new Date(o.createdAt);
       const y = d.getFullYear();
@@ -317,17 +343,17 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
       if (a.year !== b.year) return b.year - a.year;
       return b.month - a.month;
     });
-  }, [approvedOrders]);
+  }, [financialOrders]);
 
   const {
-    monthlyApprovedOrders,
     monthlyApprovedCount,
+    monthlyReturnedCount,
     monthlyFacturado,
     monthlyGananciaNeta,
     monthlyFranquicia,
     monthlyJuem
   } = React.useMemo(() => {
-    const filtered = approvedOrders.filter(o => {
+    const filtered = financialOrders.filter(o => {
       if (!o.createdAt) return false;
       const d = new Date(o.createdAt);
       return d.getFullYear() === selectedYear && d.getMonth() === selectedMonth;
@@ -336,7 +362,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     let gan = 0;
     let franq = 0;
     let juem = 0;
+    let approvedInMonth = 0;
+    let returnedInMonth = 0;
     for (const o of filtered) {
+      if (o.status === "pago_aprobado") approvedInMonth += 1;
+      if (isReturnedOrder(o)) returnedInMonth += 1;
       const b = orderFinancialsMap.get(o.id) || calculateOrderFinancials(o, productLookup);
       fact += b.productSalesNet;
       gan += b.netOperatingProfit;
@@ -344,14 +374,14 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
       juem += b.juemTotal;
     }
     return {
-      monthlyApprovedOrders: filtered,
-      monthlyApprovedCount: filtered.length,
+      monthlyApprovedCount: approvedInMonth,
+      monthlyReturnedCount: returnedInMonth,
       monthlyFacturado: fact,
       monthlyGananciaNeta: gan,
       monthlyFranquicia: franq,
       monthlyJuem: juem
     };
-  }, [approvedOrders, selectedYear, selectedMonth, orderFinancialsMap, productLookup]);
+  }, [financialOrders, selectedYear, selectedMonth, orderFinancialsMap, productLookup]);
 
   // Human-readable status badges
   const getStatusLabelAndStyle = (status: string) => {
@@ -361,6 +391,12 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
           label: "Aprobado ✓",
           colors: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-400 dark:border-emerald-900/50",
           icon: <CheckCircle className="h-3 w-3 inline mr-1" />
+        };
+      case "pedido_reembolsado":
+        return {
+          label: "Devolución ↩",
+          colors: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-400 dark:border-rose-900/50",
+          icon: <RotateCcw className="h-3 w-3 inline mr-1" />
         };
       case "pago_pendiente":
         return {
@@ -375,8 +411,9 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
           icon: <Clock className="h-3 w-3 inline mr-1" />
         };
       case "pago_rechazado":
+      case "pedido_cancelado":
         return {
-          label: "Rechazado ✗",
+          label: status === "pedido_cancelado" ? "Cancelado ✗" : "Rechazado ✗",
           colors: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-400 dark:border-rose-900/50",
           icon: <XCircle className="h-3 w-3 inline mr-1" />
         };
@@ -1026,7 +1063,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
     if (statusFilter !== "all") {
       if (statusFilter === "aprobado") matchesStatus = order.status === "pago_aprobado";
       else if (statusFilter === "pendiente") matchesStatus = order.status === "pago_pendiente" || order.status === "pedido_iniciado";
-      else if (statusFilter === "rechazado") matchesStatus = order.status === "pago_rechazado";
+      else if (statusFilter === "reembolsado") matchesStatus = isReturnedOrder(order);
+      else if (statusFilter === "rechazado") matchesStatus = order.status === "pago_rechazado" || order.status === "pedido_cancelado";
     }
 
     // Branch filter (Sucursal)
@@ -1223,9 +1261,19 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
             </div>
             <p className="text-[10px] text-zinc-500 font-bold mt-1.5">
               {isHistoricView ? (
-                <>Mes {selectedMonthName}: <span className="text-zinc-300 font-black">{monthlyApprovedCount}</span></>
+                <>
+                  Mes {selectedMonthName}: <span className="text-zinc-300 font-black">{monthlyApprovedCount}</span>
+                  {totalReturnedCount > 0 && (
+                    <span className="text-rose-400 ml-1.5">· {totalReturnedCount} dev.</span>
+                  )}
+                </>
               ) : (
-                <>Total histórico: <span className="text-zinc-300 font-black">{totalApprovedCount}</span></>
+                <>
+                  Total histórico: <span className="text-zinc-300 font-black">{totalApprovedCount}</span>
+                  {monthlyReturnedCount > 0 && (
+                    <span className="text-rose-400 ml-1.5">· {monthlyReturnedCount} dev. mes</span>
+                  )}
+                </>
               )}
             </p>
           </div>
@@ -1461,7 +1509,18 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                   : "bg-zinc-950/40 border border-zinc-800 text-zinc-400 hover:text-white shadow-sm hover:border-zinc-700/60"
               }`}
             >
-              ✗ Cancelados ({orders.filter(o => o.status === "pago_rechazado").length})
+              ✗ Cancelados ({orders.filter(o => o.status === "pago_rechazado" || o.status === "pedido_cancelado").length})
+            </button>
+            <button
+              onClick={() => { setStatusFilter("reembolsado"); setCurrentPage(1); }}
+              className={`px-3.5 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer flex items-center gap-1.5 ${
+                statusFilter === "reembolsado"
+                  ? "bg-rose-500/20 border border-rose-500/40 text-rose-300 font-extrabold shadow-[0_0_12px_rgba(244,63,94,0.15)]"
+                  : "bg-zinc-950/40 border border-zinc-800 text-zinc-400 hover:text-white shadow-sm hover:border-zinc-700/60"
+              }`}
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Devueltos ({totalReturnedCount})</span>
             </button>
           </div>
 
@@ -1575,8 +1634,26 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                   const statusInfo = getStatusLabelAndStyle(order.status);
                   
                   // Math breakdowns
-                  const { totalCost, gananciaNeta, totalPriceProducts, totalComisionML, mlShippingFee, mlNetTotal, missingCostItemsCount, franquiciaTotal: rowFran, juemTotal: rowJuem } = getOrderCostAndProfit(order, productsList);
+                  const {
+                    totalCost,
+                    gananciaNeta,
+                    totalPriceProducts,
+                    totalComisionML,
+                    mlShippingFee,
+                    mlNetTotal,
+                    missingCostItemsCount,
+                    franquiciaTotal: rowFran,
+                    juemTotal: rowJuem,
+                    hasReturns,
+                    isTotalReturn,
+                    isPartialReturn,
+                    refundedProductAmount,
+                    extraReturnShippingCost,
+                    nonRefundedPlatformFees
+                  } = getOrderCostAndProfit(order, productsList);
                   const isML = isMercadoLibreChannel(order.canal);
+                  const orderHasReturns = isReturnedOrder(order);
+                  const returnedQtyByIdx = orderHasReturns ? getOrderReturnedQtyByIndex(order) : [];
 
                   const itemsCount = order.items?.reduce((acc, it) => acc + (it.quantity || 1), 0) || 0;
 
@@ -1645,8 +1722,18 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                         </td>
 
                         {/* P. VENTA */}
-                        <td className="p-4 text-right font-mono text-xs font-black text-zinc-100">
+                        <td className="p-4 text-right font-mono text-xs font-black text-zinc-100 tabular-nums">
                           <div>$ {formatUYU(totalPriceProducts)}</div>
+                          {hasReturns && refundedProductAmount > 0 && (
+                            <span className="block text-[9px] text-rose-400 font-bold mt-0.5">
+                              Devuelto -$ {formatUYU(refundedProductAmount)}
+                            </span>
+                          )}
+                          {hasReturns && extraReturnShippingCost > 0 && (
+                            <span className="block text-[9px] text-amber-300 font-bold mt-0.5">
+                              Flete dev. -$ {formatUYU(extraReturnShippingCost)}
+                            </span>
+                          )}
                           {(order.discountAmount || 0) > 0 && (
                             <span className="block text-[9px] text-rose-400 font-bold mt-0.5">
                               (-$ {formatUYU(order.discountAmount)} cupón)
@@ -1718,9 +1805,16 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
                         {/* ESTADO */}
                         <td className="p-4 text-center">
-                          <span className={`px-2.5 py-1 rounded-xl text-[9.5px] font-black border ${statusInfo.colors}`}>
-                            {statusInfo.label}
-                          </span>
+                          <div className="inline-flex flex-col items-center gap-1">
+                            <span className={`px-2.5 py-1 rounded-xl text-[9.5px] font-black border whitespace-nowrap ${statusInfo.colors}`}>
+                              {statusInfo.label}
+                            </span>
+                            {order.status === "pago_aprobado" && isPartialReturn && (
+                              <span className="text-[9px] font-bold text-amber-400 whitespace-nowrap">
+                                Dev. parcial
+                              </span>
+                            )}
+                          </div>
                         </td>
 
                         {/* ACCIONES */}
@@ -1738,17 +1832,41 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                               </svg>
                             </button>
 
+                            {/* Registrar devolución / Nota de crédito */}
+                            {order.status === "pago_aprobado" && (
+                              <button
+                                onClick={() => setReturnModalOrder(order)}
+                                title="Registrar devolución / Nota de crédito"
+                                className="p-2 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 rounded-lg transition-transform hover:scale-105 cursor-pointer border border-rose-500/25"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+
                             {/* Editar venta */}
                             <button
+                              disabled={orderHasReturns}
                               onClick={() => handleEditOrder(order)}
-                              title="Editar venta / factura"
-                              className="p-2 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-400 rounded-lg transition-transform hover:scale-105 cursor-pointer border border-indigo-500/20"
+                              title={orderHasReturns ? "No se puede editar una factura con devoluciones registradas" : "Editar venta / factura"}
+                              className={`p-2 rounded-lg transition-transform border ${
+                                orderHasReturns
+                                  ? "bg-zinc-900/50 text-zinc-600 border-zinc-800 cursor-not-allowed opacity-50"
+                                  : "bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-400 hover:scale-105 cursor-pointer border-indigo-500/20"
+                              }`}
                             >
                               <Edit className="h-3.5 w-3.5" />
                             </button>
 
                             {/* Delete Confirmation workflow */}
-                            {deletingId === order.id ? (
+                            {orderHasReturns ? (
+                              <button
+                                disabled
+                                title="Las facturas con devolución registrada se conservan por trazabilidad"
+                                className="p-2 bg-zinc-900/50 text-zinc-600 rounded-lg border border-zinc-800 cursor-not-allowed opacity-50"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            ) : deletingId === order.id ? (
                               <div className="flex items-center gap-1.5">
                                 <button
                                   onClick={async () => {
@@ -1816,6 +1934,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                     const listML = Number(p?.precioVentaML || 0);
                                     const hasPromoML = isML && listML > 0 && Math.abs(item.unitPrice - listML) > 0.01;
                                     const promoPct = hasPromoML ? (((listML - item.unitPrice) / listML) * 100) : 0;
+                                    const returnedItemQty = isTotalReturn ? (item.quantity || 1) : (returnedQtyByIdx[idx] || 0);
                                     return (
                                       <div key={idx} className="flex flex-col sm:flex-row justify-between items-start sm:items-center bg-zinc-950/60 p-3.5 rounded-xl border border-zinc-850 gap-3 shadow-md hover:border-zinc-800 transition-all">
                                         <div>
@@ -1829,6 +1948,11 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                             <span className="bg-indigo-500/10 text-indigo-300 px-1.5 py-0.5 rounded border border-indigo-500/20 font-mono">
                                               {item.quantity} x $ {formatUYU(item.unitPrice)}
                                             </span>
+                                            {returnedItemQty > 0 && (
+                                              <span className="bg-rose-500/15 text-rose-300 px-1.5 py-0.5 rounded border border-rose-500/30 font-mono">
+                                                Devueltas: {returnedItemQty}/{item.quantity}
+                                              </span>
+                                            )}
                                             {hasPromoML && (
                                               <span className="bg-rose-500/10 text-rose-300 px-1.5 py-0.5 rounded border border-rose-500/20 font-mono">
                                                 Lista ML: $ {formatUYU(listML)} ({promoPct > 0 ? `-${promoPct.toFixed(1)}%` : `+${Math.abs(promoPct).toFixed(1)}%`})
@@ -2079,6 +2203,81 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
                                   </div>
                                 )}
+
+                                {/* RETURN / CREDIT NOTE HISTORY */}
+                                {orderHasReturns && (
+                                  <div className="p-4 bg-rose-950/20 border border-rose-500/30 rounded-xl space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/20 pb-2">
+                                      <div className="flex items-center gap-2">
+                                        <RotateCcw className="h-4 w-4 text-rose-400" />
+                                        <span className="text-xs font-black text-rose-300 uppercase tracking-wider">
+                                          Historial de Devoluciones / Notas de Crédito
+                                        </span>
+                                      </div>
+                                      <span className="text-[11px] font-mono font-bold text-rose-300 tabular-nums">
+                                        Cargos ML/MP retenidos: -$ {formatUYU(nonRefundedPlatformFees)}
+                                      </span>
+                                    </div>
+
+                                    {Array.isArray(order.returns) && order.returns.length > 0 ? (
+                                      <div className="space-y-2.5">
+                                        {order.returns.map((ret) => (
+                                          <div key={ret.id} className="p-3 bg-zinc-950/70 rounded-xl border border-zinc-800 space-y-2 text-xs">
+                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                              <div className="flex items-center gap-2">
+                                                <span className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-[10px] font-black text-rose-300 uppercase">
+                                                  {ret.returnType === "total" ? "Devolución total" : "Devolución parcial"}
+                                                </span>
+                                                <span className="font-bold text-zinc-100">{ret.reason}</span>
+                                              </div>
+                                              <span className="text-[10px] font-mono text-zinc-400 tabular-nums">
+                                                {ret.createdAt ? new Date(ret.createdAt).toLocaleString("es-AR") : ""} · Depósito: {ret.depositoDestino}
+                                              </span>
+                                            </div>
+
+                                            {ret.notes && (
+                                              <p className="text-[11px] text-zinc-400 italic">"{ret.notes}"</p>
+                                            )}
+
+                                            <div className="flex flex-wrap gap-1.5">
+                                              {(ret.items || []).map((ri, rIdx) => (
+                                                <span
+                                                  key={rIdx}
+                                                  className={`px-2 py-0.5 rounded border text-[10px] font-semibold ${
+                                                    ri.restocked
+                                                      ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
+                                                      : "bg-rose-500/10 border-rose-500/25 text-rose-300"
+                                                  }`}
+                                                >
+                                                  {ri.quantityReturned}x {ri.productName} ({ri.restocked ? "Reintegrado al stock" : "Dañado / pérdida"})
+                                                </span>
+                                              ))}
+                                            </div>
+
+                                            <div className="flex flex-wrap items-center gap-4 pt-1 text-[10.5px] font-mono text-zinc-300 tabular-nums">
+                                              <span>Facturado devuelto: <strong className="text-white">-$ {formatUYU(ret.refundedProductAmount)}</strong></span>
+                                              {Number(ret.extraReturnShippingCost || 0) > 0 && (
+                                                <span>Flete retorno: <strong className="text-rose-300">-$ {formatUYU(ret.extraReturnShippingCost || 0)}</strong></span>
+                                              )}
+                                              {Number(ret.damagedMerchandiseCost || 0) > 0 && (
+                                                <span>Pérdida mercadería: <strong className="text-rose-300">-$ {formatUYU(ret.damagedMerchandiseCost || 0)}</strong></span>
+                                              )}
+                                              <span className="text-amber-300">
+                                                {ret.retainPlatformFees !== false
+                                                  ? "Plataforma retuvo 100% de cargos"
+                                                  : "Reintegro parcial/total de cargos aplicado"}
+                                              </span>
+                                            </div>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    ) : (
+                                      <p className="text-[11px] text-zinc-400">
+                                        Pedido marcado como reembolsado / devuelto. Las comisiones y costos de plataforma permanecen descontados.
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
                               </div>
 
                               {/* Manual Status updates and other data */}
@@ -2124,59 +2323,76 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                 </div>
 
                                 <div className="space-y-2">
+                                  {order.status === "pago_aprobado" && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setReturnModalOrder(order)}
+                                      className="w-full py-2.5 px-3 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-rose-200 font-black text-xs rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2 mb-2"
+                                    >
+                                      <RotateCcw className="h-3.5 w-3.5" />
+                                      <span>Registrar Devolución / Nota de Crédito</span>
+                                    </button>
+                                  )}
+
                                   <h5 className="text-[10px] text-zinc-455 font-extrabold uppercase tracking-wider">
                                     Modificar Estado Manualmente
                                   </h5>
 
-                                  <div className="grid grid-cols-2 gap-1.5">
-                                    <button
-                                      disabled={updatingId !== null}
-                                      onClick={() => handleUpdateStatus(order.id, "pago_aprobado")}
-                                      className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
-                                        order.status === "pago_aprobado"
-                                          ? "bg-emerald-600/25 border border-emerald-500/40 text-emerald-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(16,185,129,0.15)]"
-                                          : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
-                                      }`}
-                                    >
-                                      ✓ Aprobado
-                                    </button>
-                                    
-                                    <button
-                                      disabled={updatingId !== null}
-                                      onClick={() => handleUpdateStatus(order.id, "pago_pendiente")}
-                                      className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
-                                        order.status === "pago_pendiente"
-                                          ? "bg-amber-500/20 border border-amber-500/30 text-amber-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(245,158,11,0.15)]"
-                                          : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
-                                      }`}
-                                    >
-                                      ⌚ Pendiente
-                                    </button>
+                                  {orderHasReturns ? (
+                                    <p className="text-[11px] text-zinc-400 bg-zinc-950/60 border border-zinc-800 rounded-lg p-2.5">
+                                      Esta factura ya tiene devoluciones registradas; el estado queda protegido para mantener la coherencia de stock y comisiones.
+                                    </p>
+                                  ) : (
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                      <button
+                                        disabled={updatingId !== null}
+                                        onClick={() => handleUpdateStatus(order.id, "pago_aprobado")}
+                                        className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
+                                          order.status === "pago_aprobado"
+                                            ? "bg-emerald-600/25 border border-emerald-500/40 text-emerald-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(16,185,129,0.15)]"
+                                            : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
+                                        }`}
+                                      >
+                                        ✓ Aprobado
+                                      </button>
+                                      
+                                      <button
+                                        disabled={updatingId !== null}
+                                        onClick={() => handleUpdateStatus(order.id, "pago_pendiente")}
+                                        className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
+                                          order.status === "pago_pendiente"
+                                            ? "bg-amber-500/20 border border-amber-500/30 text-amber-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(245,158,11,0.15)]"
+                                            : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
+                                        }`}
+                                      >
+                                        ⌚ Pendiente
+                                      </button>
 
-                                    <button
-                                      disabled={updatingId !== null}
-                                      onClick={() => handleUpdateStatus(order.id, "pago_rechazado")}
-                                      className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
-                                        order.status === "pago_rechazado"
-                                          ? "bg-rose-500/20 border border-rose-500/30 text-rose-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(244,63,94,0.15)]"
-                                          : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
-                                      }`}
-                                    >
-                                      ✗ Rechazado
-                                    </button>
+                                      <button
+                                        disabled={updatingId !== null}
+                                        onClick={() => handleUpdateStatus(order.id, "pago_rechazado")}
+                                        className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
+                                          order.status === "pago_rechazado"
+                                            ? "bg-rose-500/20 border border-rose-500/30 text-rose-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(244,63,94,0.15)]"
+                                            : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
+                                        }`}
+                                      >
+                                        ✗ Rechazado
+                                      </button>
 
-                                    <button
-                                      disabled={updatingId !== null}
-                                      onClick={() => handleUpdateStatus(order.id, "pedido_iniciado")}
-                                      className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
-                                        order.status === "pedido_iniciado"
-                                          ? "bg-sky-500/20 border border-sky-500/30 text-sky-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(14,165,233,0.15)]"
-                                          : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
-                                      }`}
-                                    >
-                                      📝 Lead
-                                    </button>
-                                  </div>
+                                      <button
+                                        disabled={updatingId !== null}
+                                        onClick={() => handleUpdateStatus(order.id, "pedido_iniciado")}
+                                        className={`px-3 py-2 text-[10px] font-black rounded-lg transition-all cursor-pointer ${
+                                          order.status === "pedido_iniciado"
+                                            ? "bg-sky-500/20 border border-sky-500/30 text-sky-400 font-extrabold scale-[1.01] shadow-[0_0_10px_rgba(14,165,233,0.15)]"
+                                            : "bg-zinc-950/40 hover:bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-white"
+                                        }`}
+                                      >
+                                        📝 Lead
+                                      </button>
+                                    </div>
+                                  )}
                                 </div>
 
                                 {order.status === "pago_pendiente" && (
@@ -3164,6 +3380,30 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
           </div>
         </div>,
         document.body
+      )}
+
+      {/* MODAL DEVOLUCIÓN / NOTA DE CRÉDITO */}
+      {returnModalOrder && (
+        <OrderReturnModal
+          order={returnModalOrder}
+          products={productsList}
+          historicalProductCosts={store.historicalProductCosts}
+          authToken={authToken}
+          onClose={() => setReturnModalOrder(null)}
+          onReturnSuccess={async (payload) => {
+            setReturnModalOrder(null);
+            if (onOrderReturnProcessed) {
+              onOrderReturnProcessed(payload);
+            } else {
+              if (onOrderUpdated && payload.order) {
+                onOrderUpdated(payload.order);
+              }
+              if (onRefreshStore) {
+                await onRefreshStore();
+              }
+            }
+          }}
+        />
       )}
 
     </div>

@@ -40,6 +40,8 @@ import {
   buildProductLookup,
   calculateInventoryMetrics,
   calculateOrderFinancials,
+  getOrderReturnedQtyByIndex,
+  isFinancialActiveStatus,
   isMercadoLibreChannel
 } from "../utils/finance";
 
@@ -146,9 +148,9 @@ export function DashboardGeneral({
   const couponsList = store.coupons || [];
   const activeCoupons = couponsList.filter(c => c.active !== false);
 
-  // Check if we have real approved orders to display genuine metrics
+  // Check if we have real approved/returned orders to display genuine metrics
   const usingRealData = useMemo(() => {
-    return (store.orders || []).some(o => o.status === "pago_aprobado");
+    return (store.orders || []).some(o => isFinancialActiveStatus(o.status));
   }, [store.orders]);
 
   // Fixed reference date: June 1st, 2026 for simulation, or current date for real data
@@ -205,7 +207,7 @@ export function DashboardGeneral({
   // Dynamic Sales, Profits & Orders Engine (Real Data-First with simulation fallback)
   const salesHistory = useMemo(() => {
     if (usingRealData) {
-      const approvedOrders = (store.orders || []).filter(o => o.status === "pago_aprobado");
+      const financialOrders = (store.orders || []).filter(o => isFinancialActiveStatus(o.status));
       const days = daysList;
 
       // Also compute comparable previous period for genuine % growth
@@ -220,6 +222,7 @@ export function DashboardGeneral({
       }
 
       let prevPeriodSales = 0;
+      let activeApprovedOrdersCount = 0;
       const ordersList: {
         id: string;
         date: string;
@@ -229,7 +232,7 @@ export function DashboardGeneral({
         items: { product: Product; quantity: number; price: number }[];
       }[] = [];
 
-      approvedOrders.forEach(o => {
+      financialOrders.forEach(o => {
         const dateString = o.createdAt ? o.createdAt.split("T")[0] : "";
         const calc = calculateOrderFinancials(o, productLookup);
 
@@ -238,7 +241,15 @@ export function DashboardGeneral({
         }
         if (!days.includes(dateString)) return;
 
-        const orderItems: { product: Product; quantity: number; price: number }[] = (o.items || []).map(item => {
+        if (o.status === "pago_aprobado") {
+          activeApprovedOrdersCount += 1;
+        }
+
+        const returnedByIdx = calc.hasReturns ? getOrderReturnedQtyByIndex(o) : [];
+        const orderItems: { product: Product; quantity: number; price: number }[] = (o.items || []).map((item, idx) => {
+          const origQty = Math.max(1, Number(item.quantity) || 1);
+          const retQty = calc.isTotalReturn ? origQty : (returnedByIdx[idx] || 0);
+          const remQty = Math.max(0, origQty - retQty);
           const matchedProd = item.productId ? productByIdMap.get(String(item.productId)) : undefined;
           const p = matchedProd || {
             id: item.productId || "",
@@ -250,10 +261,10 @@ export function DashboardGeneral({
           } as Product;
           return {
             product: p,
-            quantity: item.quantity,
+            quantity: remQty,
             price: item.unitPrice
           };
-        });
+        }).filter(it => it.quantity > 0);
 
         ordersList.push({
           id: o.id,
@@ -266,7 +277,7 @@ export function DashboardGeneral({
       });
 
       const totalSales = ordersList.reduce((sum, o) => sum + o.total, 0);
-      const totalOrders = ordersList.length;
+      const totalOrders = activeApprovedOrdersCount;
       const avgTicket = totalOrders > 0 ? totalSales / totalOrders : 0;
       const totalProfit = ordersList.reduce((sum, o) => sum + o.profit, 0);
       const growthPercent = prevPeriodSales > 0
@@ -281,12 +292,12 @@ export function DashboardGeneral({
       ordersList.forEach(o => {
         if (dailyMap[o.date]) {
           dailyMap[o.date].sales += o.total;
-          dailyMap[o.date].ordersCount += 1;
+          if (o.total > 0) dailyMap[o.date].ordersCount += 1;
         }
       });
       const dailySales = days.map(d => dailyMap[d]);
 
-      // Top products sold from real orders
+      // Top products sold from real orders (net of returned units)
       const productSalesMap: Record<string, { product: Product; quantity: number; revenue: number }> = {};
       ordersList.forEach(o => {
         o.items.forEach(item => {
@@ -548,7 +559,7 @@ export function DashboardGeneral({
 
   // Computation of month-by-month sales performance (strictly aligned with canonical JUEM financial engine)
   const monthlyData = useMemo(() => {
-    const approvedOrders = (store.orders || []).filter(o => o.status === "pago_aprobado");
+    const financialOrders = (store.orders || []).filter(o => isFinancialActiveStatus(o.status));
 
     return monthNames.map((monthName, idx) => {
       let sales = 0;
@@ -559,13 +570,13 @@ export function DashboardGeneral({
       let totalShipping = 0;
 
       if (usingRealData) {
-        const monthOrders = approvedOrders.filter(o => {
+        const monthOrders = financialOrders.filter(o => {
           if (!o.createdAt) return false;
           const d = new Date(o.createdAt);
           return d.getFullYear() === selectedYear && d.getMonth() === idx;
         });
 
-        ordersCount = monthOrders.length;
+        ordersCount = monthOrders.filter(o => o.status === "pago_aprobado").length;
         monthOrders.forEach(o => {
           const calc = calculateOrderFinancials(o, productLookup);
           sales += calc.productSalesNet;
@@ -1677,9 +1688,9 @@ export function DashboardGeneral({
             const daysInMonth = new Date(selectedYear, m.monthIndex + 1, 0).getDate();
             const dailyAvg = Math.round(m.sales / daysInMonth);
 
-            // Filter real orders for this specific month & year
+            // Filter real orders (approved + refunded) for this specific month & year
             const monthRawOrders = (store.orders || [])
-              .filter(o => o.status === "pago_aprobado")
+              .filter(o => isFinancialActiveStatus(o.status))
               .filter(o => {
                 const d = new Date(o.createdAt);
                 return d.getFullYear() === selectedYear && d.getMonth() === m.monthIndex;
@@ -1691,9 +1702,12 @@ export function DashboardGeneral({
             const totalProductosMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).productSalesNet, 0);
             const totalEnviosMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).shippingCost, 0);
             const totalComisionesMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).totalCommissions, 0);
-            const totalMlShippingMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).mlShippingFee, 0);
+            const totalMlShippingMes = monthRawOrders.reduce((acc, o) => {
+              const c = calculateOrderFinancials(o, productLookup);
+              return acc + c.mlShippingFee + c.extraReturnShippingCost;
+            }, 0);
             const totalCostoProdMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).cmv, 0);
-            const totalNetoCobroMes = Math.max(0, monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).netAfterCommissions, 0));
+            const totalNetoCobroMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).netAfterCommissions, 0);
             const totalGananciaRealMes = monthRawOrders.reduce((acc, o) => acc + calculateOrderFinancials(o, productLookup).netOperatingProfit, 0);
 
             // Compute purchase bills / expenses recorded in this month (stock purchases + expenses, NOT equal to CMV)
@@ -1914,9 +1928,9 @@ export function DashboardGeneral({
                           const dateFormatted = `${oDate.getDate().toString().padStart(2, '0')}/${(oDate.getMonth() + 1).toString().padStart(2, '0')} ${oDate.getHours().toString().padStart(2, '0')}:${oDate.getMinutes().toString().padStart(2, '0')}`;
                           const oCalc = calculateOrderFinancials(ord, productLookup);
                           const oBruto = oCalc.productSalesNet;
-                          const oEnvio = oCalc.mlShippingFee;
+                          const oEnvio = oCalc.mlShippingFee + oCalc.extraReturnShippingCost;
                           const oComision = oCalc.totalCommissions;
-                          const oNeto = (ord.paymentNetReceived !== undefined && ord.paymentNetReceived !== null)
+                          const oNeto = (!oCalc.hasReturns && ord.paymentNetReceived !== undefined && ord.paymentNetReceived !== null)
                             ? Number(ord.paymentNetReceived)
                             : oCalc.netAfterCommissions;
                           const isExpanded = expandedOrderId === ord.id;
@@ -1937,6 +1951,11 @@ export function DashboardGeneral({
                                   </div>
                                   <div className="text-[10px] text-zinc-500 font-mono">
                                     #{ord.id.substring(0, 8)}
+                                    {oCalc.hasReturns && (
+                                      <span className="ml-1.5 text-rose-400 font-sans font-bold">
+                                        {oCalc.isTotalReturn ? "· Devolución" : "· Dev. parcial"}
+                                      </span>
+                                    )}
                                   </div>
                                 </td>
                                 <td className="py-3 px-3.5 whitespace-nowrap">
@@ -1964,7 +1983,7 @@ export function DashboardGeneral({
                                 </td>
                                 <td className="py-3 px-3.5 text-right font-mono text-amber-400 whitespace-nowrap">
                                   {oEnvio > 0 ? (
-                                    <span title="Costo de etiqueta descontado por Mercado Envíos">
+                                    <span title="Costo de etiqueta / flete retenido por Mercado Envíos o devolución">
                                       -${oEnvio.toLocaleString("es-AR", { minimumFractionDigits: 2 })}
                                     </span>
                                   ) : (
@@ -1978,11 +1997,15 @@ export function DashboardGeneral({
                                     <span className="text-zinc-600">$0,00</span>
                                   )}
                                 </td>
-                                <td className="py-3 px-3.5 text-right font-mono text-emerald-400 font-black whitespace-nowrap text-xs bg-emerald-500/5">
-                                  +${oNeto.toLocaleString("es-AR", { minimumFractionDigits: 2 })}
+                                <td className={`py-3 px-3.5 text-right font-mono font-black whitespace-nowrap text-xs ${oNeto >= 0 ? "text-emerald-400 bg-emerald-500/5" : "text-rose-400 bg-rose-500/5"}`}>
+                                  {oNeto >= 0 ? "+" : "-"}${Math.abs(oNeto).toLocaleString("es-AR", { minimumFractionDigits: 2 })}
                                 </td>
                                 <td className="py-3 px-3.5 text-center whitespace-nowrap">
-                                  {isRecentML ? (
+                                  {oCalc.isTotalReturn ? (
+                                    <span className="inline-flex items-center gap-1 text-[9px] font-bold px-2 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                                      Devolución (cargos retenidos)
+                                    </span>
+                                  ) : isRecentML ? (
                                     <span className="inline-flex items-center gap-1 text-[9px] font-bold px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
                                       <Clock className="w-2.5 h-2.5" /> En entrega (A liberar)
                                     </span>

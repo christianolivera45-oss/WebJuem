@@ -270,6 +270,43 @@ export type OrderStatus =
   | "pedido_cancelado"
   | "pedido_reembolsado";
 
+export interface ReturnedOrderItemRecord {
+  orderItemId?: string;
+  orderItemIndex?: number;
+  productId?: string;
+  variantId?: string;
+  productName: string;
+  sku?: string;
+  sizeSelected?: string;
+  colorSelected?: string;
+  quantityReturned: number;
+  unitPrice: number;
+  unitCost: number;
+  comisionMLPerUnit: number;
+  restocked: boolean;
+}
+
+export interface OrderReturnSummary {
+  id: string;
+  createdAt: string;
+  returnType: "total" | "parcial";
+  reason: string;
+  notes?: string;
+  depositoDestino: "Pinamar" | "Montevideo";
+  refundedProductAmount: number;
+  refundedShippingAmount: number;
+  retainPlatformFees: boolean;
+  refundedCommissionAmount: number;
+  refundedMlShippingFeeAmount: number;
+  refundedPaymentFeeAmount: number;
+  extraReturnShippingCost: number;
+  damagedMerchandiseCost: number;
+  restockedUnitsCount: number;
+  damagedUnitsCount: number;
+  items: ReturnedOrderItemRecord[];
+  createdBy?: string;
+}
+
 export interface Order {
   id: string; // UUID or ID
   customerName: string;
@@ -285,6 +322,8 @@ export interface Order {
   status: OrderStatus;
   notes?: string;
   bypassStockDeduction?: boolean;
+  returnStatus?: "ninguna" | "parcial" | "total";
+  returns?: OrderReturnSummary[];
   createdAt: string;
   updatedAt?: string;
   items?: OrderItem[];

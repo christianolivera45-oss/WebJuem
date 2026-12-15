@@ -26,6 +26,8 @@ import {
   calculateInventoryMetrics,
   calculateOrderFinancials,
   computeComboCostFromLookup,
+  getOrderReturnedQtyByIndex,
+  isFinancialActiveStatus,
   isMercadoLibreChannel
 } from "./src/utils/finance";
 import pg from "pg";
@@ -2583,9 +2585,9 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         .catch((imgErr) => { console.warn("Product images table read failed (possibly not created yet):", imgErr); return { rows: [] as any[] }; }),
       pool.query("SELECT id, product_id, sku, size_value, color_name, color_code, additional_price, stock, image_url, imagenes, price, stock_pinamar, stock_montevideo FROM public.product_variants WHERE active = true;")
         .catch((varErr) => { console.warn("Product variants table read failed (possibly not created yet):", varErr); return { rows: [] as any[] }; }),
-      pool.query("SELECT id, customer_email, customer_name, customer_phone, subtotal, discount_amount, shipping_cost, ml_shipping_fee, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, created_at, updated_at, surcharge_amount, payment_id, payment_fee, payment_net_received, payment_details FROM public.orders ORDER BY created_at DESC;")
+      pool.query("SELECT id, customer_email, customer_name, customer_phone, subtotal, discount_amount, shipping_cost, ml_shipping_fee, total, applied_coupon_code, current_status, notes, payment_method, deposito_origen, canal, bypass_stock_deduction, return_status, return_details, created_at, updated_at, surcharge_amount, payment_id, payment_fee, payment_net_received, payment_details FROM public.orders ORDER BY created_at DESC;")
         .catch((ordErr) => { console.warn("Orders table read failed:", ordErr); return null; }),
-      pool.query("SELECT id, order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml, cost_price FROM public.order_items;")
+      pool.query("SELECT id, order_id, product_id, variant_id, product_name, sku, size_selected, color_selected, unit_price, quantity, total_price, comision_ml, cost_price FROM public.order_items ORDER BY id ASC;")
         .catch((itemErr) => { console.warn("Order items table read failed:", itemErr); return null; }),
       pool.query("SELECT id, provider_name, provider_rut, document_type, document_number, date, currency, subtotal, iva_amount, total, payment_method, deposito_origen, notes, items, created_at, updated_at FROM public.bills ORDER BY date DESC, created_at DESC;")
         .catch((billErr) => { console.warn("Bills database table read failed (possibly not created yet):", billErr); return null; }),
@@ -2838,6 +2840,8 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         depositoOrigen: row.deposito_origen || "Pinamar",
         canal: row.canal || "Web",
         bypassStockDeduction: !!row.bypass_stock_deduction,
+        returnStatus: (row.return_status || (row.current_status === "pedido_reembolsado" ? "total" : "ninguna")) as "ninguna" | "parcial" | "total",
+        returns: row.return_details ? (typeof row.return_details === "string" ? JSON.parse(row.return_details) : row.return_details) : [],
         surchargeAmount: row.surcharge_amount ? Number(row.surcharge_amount) : 0,
         paymentId: row.payment_id || undefined,
         paymentFee: row.payment_fee !== null && row.payment_fee !== undefined ? Number(row.payment_fee) : 0,
@@ -3876,6 +3880,8 @@ async function initPostgresStore(): Promise<ShopState | null> {
       ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS bypass_stock_deduction BOOLEAN DEFAULT false;
       ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS surcharge_amount NUMERIC(10, 2) DEFAULT 0.00;
       ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS ml_shipping_fee NUMERIC(10, 2) NOT NULL DEFAULT 0.00;
+      ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS return_status VARCHAR(20) NOT NULL DEFAULT 'ninguna';
+      ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS return_details JSONB NOT NULL DEFAULT '[]'::jsonb;
     `);
 
     await pool.query(`
@@ -8795,12 +8801,14 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     let itemsSold = 0;
 
     for (const o of state.orders || []) {
-      if (o.status !== "pago_aprobado") continue;
+      if (!isFinancialActiveStatus(o.status)) continue;
       const orderTs = o.createdAt ? new Date(o.createdAt).getTime() : 0;
       if (orderTs < startDateMs || orderTs >= endDateMs) continue;
 
       const calc = calculateOrderFinancials(o, lookup);
-      salesCount += 1;
+      if (o.status === "pago_aprobado") {
+        salesCount += 1;
+      }
       totalFacturado += calc.productSalesNet;
       totalCMV += calc.cmv;
       totalComisiones += calc.totalCommissions;
@@ -12362,9 +12370,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         try {
           await client.query("BEGIN;");
 
-          // Fetch existing/original order status and bypass_stock_deduction
+          // Fetch existing/original order status, bypass_stock_deduction, and return_details
           const oldOrderRes = await client.query(
-            "SELECT current_status, bypass_stock_deduction, deposito_origen FROM public.orders WHERE id = $1 FOR UPDATE;",
+            "SELECT current_status, bypass_stock_deduction, deposito_origen, return_status, return_details FROM public.orders WHERE id = $1 FOR UPDATE;",
             [id]
           );
           
@@ -12372,6 +12380,17 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             const oldStatus = oldOrderRes.rows[0].current_status;
             const oldBypass = !!oldOrderRes.rows[0].bypass_stock_deduction;
             const oldDep = oldOrderRes.rows[0].deposito_origen || "Pinamar";
+            const existingReturns = Array.isArray(oldOrderRes.rows[0].return_details)
+              ? oldOrderRes.rows[0].return_details
+              : [];
+
+            if (oldStatus === "pedido_reembolsado" || existingReturns.length > 0) {
+              await client.query("ROLLBACK;");
+              return res.status(400).json({
+                success: false,
+                message: "No se puede editar una factura que ya tiene devoluciones o notas de crédito registradas."
+              });
+            }
             
             // If it originally deducted stock (approved + not bypassed), return it
             if (oldStatus === "pago_aprobado" && !oldBypass) {
@@ -12454,6 +12473,12 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         if (currentStoreState.orders) {
           const oldOrder = currentStoreState.orders.find((o: any) => o.id === id);
           if (oldOrder) {
+            if (oldOrder.status === "pedido_reembolsado" || (Array.isArray(oldOrder.returns) && oldOrder.returns.length > 0)) {
+              return res.status(400).json({
+                success: false,
+                message: "No se puede editar una factura que ya tiene devoluciones registradas."
+              });
+            }
             // If it originally deducted stock (approved + not bypassed), return it
             if (oldOrder.status === "pago_aprobado" && !oldOrder.bypassStockDeduction) {
               reintegrateStockMemory(oldOrder.items || [], oldOrder.depositoOrigen || "Pinamar");
@@ -12661,9 +12686,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         try {
           await client.query("BEGIN;");
           
-          // Get original status, bypass flag, and warehouse to see if we should return stock
+          // Get original status, bypass flag, return status, and warehouse to protect return audit & stock
           const orderRes = await client.query(
-            "SELECT current_status, bypass_stock_deduction, deposito_origen FROM public.orders WHERE id = $1 FOR UPDATE;",
+            "SELECT current_status, bypass_stock_deduction, deposito_origen, return_status, return_details FROM public.orders WHERE id = $1 FOR UPDATE;",
             [id]
           );
           
@@ -12671,6 +12696,16 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             const status = orderRes.rows[0].current_status;
             const bypass = !!orderRes.rows[0].bypass_stock_deduction;
             const dep = orderRes.rows[0].deposito_origen || "Pinamar";
+            const returnStatus = String(orderRes.rows[0].return_status || "ninguna");
+            const returnDetails = Array.isArray(orderRes.rows[0].return_details) ? orderRes.rows[0].return_details : [];
+
+            if (status === "pedido_reembolsado" || returnStatus !== "ninguna" || returnDetails.length > 0) {
+              await client.query("ROLLBACK;");
+              return res.status(400).json({
+                success: false,
+                message: "No se puede eliminar una factura que ya tiene devoluciones o notas de crédito registradas."
+              });
+            }
             
             if (status === "pago_aprobado" && !bypass) {
               await reintegrateStockDb(client, id, dep);
@@ -12698,6 +12733,17 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       } else {
         if (currentStoreState.orders) {
           const order = currentStoreState.orders.find((o: any) => o.id === id);
+          if (
+            order &&
+            (order.status === "pedido_reembolsado" ||
+              (order.returnStatus && order.returnStatus !== "ninguna") ||
+              (Array.isArray(order.returns) && order.returns.length > 0))
+          ) {
+            return res.status(400).json({
+              success: false,
+              message: "No se puede eliminar una factura que ya tiene devoluciones o notas de crédito registradas."
+            });
+          }
           if (order && order.status === "pago_aprobado" && !order.bypassStockDeduction) {
             reintegrateStockMemory(order.items || [], order.depositoOrigen || "Pinamar");
           }
@@ -12711,6 +12757,548 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     } catch (err: any) {
       console.error("Error deleting order:", err);
       res.status(500).json({ success: false, message: "No se pudo eliminar el pedido.", error: err.message });
+    }
+  });
+
+  // POST register a full or partial invoice/order return (Nota de Crédito / Devolución)
+  app.post("/api/orders/:id/return", async (req, res) => {
+    const authHeader = req.headers.authorization;
+    if (!isValidToken(authHeader)) {
+      return res.status(403).json({ success: false, message: "Acceso denegado. Se requiere autenticación de administrador principal." });
+    }
+
+    const { id } = req.params;
+    const rawReason = String(req.body?.reason || "").trim();
+    const rawNotes = String(req.body?.notes || "").trim();
+    const rawDeposito = String(req.body?.depositoDestino || "").trim();
+    const retainPlatformFees = req.body?.retainPlatformFees !== false;
+    const extraReturnShippingCost = Math.max(0, Number(req.body?.extraReturnShippingCost) || 0);
+    const requestedItems = Array.isArray(req.body?.items) ? req.body.items : [];
+
+    if (!rawReason) {
+      return res.status(400).json({ success: false, message: "El motivo de la devolución es obligatorio." });
+    }
+    if (requestedItems.length === 0) {
+      return res.status(400).json({ success: false, message: "Debes seleccionar al menos un artículo para devolver." });
+    }
+
+    const returnId = `ret-${crypto.randomUUID()}`;
+    const createdAtIso = new Date().toISOString();
+
+    try {
+      const pool = getDbPool();
+      if (pool && !dbUnavailable) {
+        const client = await pool.connect();
+        let returnRecord: any = null;
+        try {
+          await client.query("BEGIN;");
+
+          if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+            await client.query("ROLLBACK;");
+            return res.status(404).json({ success: false, message: "Factura / pedido no encontrado." });
+          }
+
+          const orderRes = await client.query(
+            `SELECT id, subtotal, discount_amount, surcharge_amount, shipping_cost, ml_shipping_fee, total,
+                    current_status, deposito_origen, canal, payment_method, payment_fee, customer_name, customer_email,
+                    return_status, return_details
+             FROM public.orders WHERE id = $1 FOR UPDATE;`,
+            [id]
+          );
+
+          if (orderRes.rows.length === 0) {
+            await client.query("ROLLBACK;");
+            return res.status(404).json({ success: false, message: "Factura / pedido no encontrado." });
+          }
+
+          const ord = orderRes.rows[0];
+          if (ord.current_status !== "pago_aprobado") {
+            await client.query("ROLLBACK;");
+            return res.status(400).json({
+              success: false,
+              message: ord.current_status === "pedido_reembolsado"
+                ? "Esta factura ya fue devuelta en su totalidad."
+                : "Solo se pueden registrar devoluciones sobre facturas aprobadas."
+            });
+          }
+
+          const itemsRes = await client.query(
+            `SELECT id, product_id, variant_id, product_name, sku, size_selected, color_selected,
+                    unit_price, quantity, total_price, comision_ml, cost_price
+             FROM public.order_items WHERE order_id = $1 ORDER BY id ASC;`,
+            [id]
+          );
+          const dbItems = itemsRes.rows;
+          if (dbItems.length === 0) {
+            await client.query("ROLLBACK;");
+            return res.status(400).json({ success: false, message: "La factura no tiene artículos registrados para devolver." });
+          }
+
+          const existingReturns: any[] = Array.isArray(ord.return_details)
+            ? ord.return_details
+            : (typeof ord.return_details === "string" ? JSON.parse(ord.return_details) : []);
+
+          const mappedItemsForHelper = dbItems.map(it => ({
+            id: it.id,
+            productId: it.product_id ? String(it.product_id) : undefined,
+            variantId: it.variant_id || undefined,
+            productName: it.product_name,
+            sku: it.sku || undefined,
+            sizeSelected: it.size_selected || undefined,
+            colorSelected: it.color_selected || undefined,
+            unitPrice: Number(it.unit_price),
+            quantity: Number(it.quantity),
+            totalPrice: Number(it.total_price),
+            comisionML: Number(it.comision_ml || 0),
+            costPrice: it.cost_price !== null && it.cost_price !== undefined ? Number(it.cost_price) : undefined
+          }));
+
+          const alreadyReturnedByIdx = getOrderReturnedQtyByIndex({
+            items: mappedItemsForHelper,
+            returns: existingReturns
+          });
+
+          const depositoDestino: "Pinamar" | "Montevideo" =
+            rawDeposito === "Montevideo" ? "Montevideo" : rawDeposito === "Pinamar" ? "Pinamar" : (ord.deposito_origen === "Montevideo" ? "Montevideo" : "Pinamar");
+
+          const newReturnedItems: any[] = [];
+          const newlyReturnedQtyByIdx = dbItems.map(() => 0);
+
+          for (const reqItem of requestedItems) {
+            const qtyReq = Math.floor(Number(reqItem?.quantityReturned) || 0);
+            if (qtyReq <= 0) continue;
+
+            let idx = -1;
+            if (reqItem?.orderItemId) {
+              idx = dbItems.findIndex(it => String(it.id) === String(reqItem.orderItemId));
+            }
+            if (idx === -1 && reqItem?.orderItemIndex !== undefined && dbItems[Number(reqItem.orderItemIndex)]) {
+              idx = Number(reqItem.orderItemIndex);
+            }
+            if (idx === -1) continue;
+
+            const dbItem = dbItems[idx];
+            const origQty = Math.max(1, Number(dbItem.quantity) || 1);
+            const remaining = Math.max(0, origQty - (alreadyReturnedByIdx[idx] || 0) - newlyReturnedQtyByIdx[idx]);
+            if (remaining <= 0) {
+              await client.query("ROLLBACK;");
+              return res.status(400).json({
+                success: false,
+                message: `El artículo "${dbItem.product_name}" ya no tiene unidades pendientes para devolver.`
+              });
+            }
+            if (qtyReq > remaining) {
+              await client.query("ROLLBACK;");
+              return res.status(400).json({
+                success: false,
+                message: `La cantidad a devolver de "${dbItem.product_name}" supera las unidades disponibles (${remaining}).`
+              });
+            }
+
+            newlyReturnedQtyByIdx[idx] += qtyReq;
+
+            let resolvedUnitCost = Number(dbItem.cost_price || 0);
+            if (resolvedUnitCost <= 0 && dbItem.product_id) {
+              const pCostRes = await client.query("SELECT precio_compra FROM public.products WHERE id = $1;", [dbItem.product_id]);
+              resolvedUnitCost = Number(pCostRes.rows[0]?.precio_compra || 0);
+            }
+
+            const restocked = reqItem?.restocked !== false;
+            newReturnedItems.push({
+              orderItemId: dbItem.id,
+              orderItemIndex: idx,
+              productId: dbItem.product_id ? String(dbItem.product_id) : undefined,
+              variantId: dbItem.variant_id || undefined,
+              productName: dbItem.product_name,
+              sku: dbItem.sku || undefined,
+              sizeSelected: dbItem.size_selected || undefined,
+              colorSelected: dbItem.color_selected || undefined,
+              quantityReturned: qtyReq,
+              unitPrice: Number(dbItem.unit_price || 0),
+              unitCost: resolvedUnitCost,
+              comisionMLPerUnit: Number(dbItem.comision_ml || 0),
+              restocked
+            });
+          }
+
+          if (newReturnedItems.length === 0) {
+            await client.query("ROLLBACK;");
+            return res.status(400).json({ success: false, message: "Debes indicar al menos 1 unidad válida para devolver." });
+          }
+
+          // Check whether the entire order is now returned
+          const isNowTotal = dbItems.every((it, idx) => {
+            const origQty = Math.max(1, Number(it.quantity) || 1);
+            return (alreadyReturnedByIdx[idx] || 0) + (newlyReturnedQtyByIdx[idx] || 0) >= origQty;
+          });
+
+          // Calculate refunded product amount proportionally against net order product revenue
+          const origProductNet = Math.max(
+            0,
+            Number(ord.subtotal || 0) - Number(ord.discount_amount || 0) + Number(ord.surcharge_amount || 0)
+          );
+          const prevRefundedProd = existingReturns.reduce((acc, r) => acc + Math.max(0, Number(r.refundedProductAmount || 0)), 0);
+          const remainingOrderProdNet = Math.max(0, Number((origProductNet - prevRefundedProd).toFixed(2)));
+
+          let refundedProductAmount = 0;
+          if (isNowTotal) {
+            refundedProductAmount = remainingOrderProdNet;
+          } else {
+            const subtotalNum = Number(ord.subtotal || 0);
+            const scaleRatio = subtotalNum > 0 ? origProductNet / subtotalNum : 1;
+            const rawSum = newReturnedItems.reduce((acc, it) => acc + (it.quantityReturned * it.unitPrice * scaleRatio), 0);
+            refundedProductAmount = Math.min(remainingOrderProdNet, Number(rawSum.toFixed(2)));
+          }
+
+          const origShippingCost = Number(ord.shipping_cost || 0);
+          const prevRefundedShip = existingReturns.reduce((acc, r) => acc + Math.max(0, Number(r.refundedShippingAmount || 0)), 0);
+          const remainingShipping = Math.max(0, Number((origShippingCost - prevRefundedShip).toFixed(2)));
+          const requestedRefundShip = Number(req.body?.refundedShippingAmount);
+          const refundedShippingAmount = isNowTotal
+            ? remainingShipping
+            : Math.min(remainingShipping, Math.max(0, Number.isFinite(requestedRefundShip) ? Number(requestedRefundShip.toFixed(2)) : 0));
+
+          const isML = isMercadoLibreChannel(ord.canal);
+          const origComisionML = isML
+            ? dbItems.reduce((acc, it) => acc + Math.max(1, Number(it.quantity) || 1) * Number(it.comision_ml || 0), 0)
+            : 0;
+          const origMlShippingFee = isML ? Number(ord.ml_shipping_fee || 0) : 0;
+          const origPaymentFee = Number(ord.payment_fee || 0);
+
+          const prevRefundedComm = existingReturns.reduce((acc, r) => acc + Math.max(0, Number(r.refundedCommissionAmount || 0)), 0);
+          const prevRefundedMlShip = existingReturns.reduce((acc, r) => acc + Math.max(0, Number(r.refundedMlShippingFeeAmount || 0)), 0);
+          const prevRefundedPayFee = existingReturns.reduce((acc, r) => acc + Math.max(0, Number(r.refundedPaymentFeeAmount || 0)), 0);
+
+          // By default (and especially on Mercado Libre/Mercado Pago), platform retains 100% of fees & shipping deductions
+          const refundedCommissionAmount = retainPlatformFees
+            ? 0
+            : Math.min(Math.max(0, origComisionML - prevRefundedComm), Math.max(0, Number(req.body?.refundedCommissionAmount) || 0));
+          const refundedMlShippingFeeAmount = retainPlatformFees
+            ? 0
+            : Math.min(Math.max(0, origMlShippingFee - prevRefundedMlShip), Math.max(0, Number(req.body?.refundedMlShippingFeeAmount) || 0));
+          const refundedPaymentFeeAmount = retainPlatformFees
+            ? 0
+            : Math.min(Math.max(0, origPaymentFee - prevRefundedPayFee), Math.max(0, Number(req.body?.refundedPaymentFeeAmount) || 0));
+
+          let damagedMerchandiseCost = 0;
+          let restockedUnitsCount = 0;
+          let damagedUnitsCount = 0;
+
+          // Reintegrate restocked items & log inventory_movements ('devolucion_cliente')
+          for (const retItem of newReturnedItems) {
+            if (retItem.restocked) {
+              restockedUnitsCount += retItem.quantityReturned;
+              if (retItem.productId) {
+                await reintegrateSingleItemStockDb(
+                  client,
+                  retItem.productId,
+                  retItem.variantId || null,
+                  retItem.quantityReturned,
+                  depositoDestino,
+                  retItem.sizeSelected || null,
+                  retItem.colorSelected || null
+                );
+
+                try {
+                  const pCheck = await client.query(
+                    "SELECT is_combo, combo_components, name, codigo, stock, stock_pinamar, stock_montevideo, precio_compra FROM public.products WHERE id = $1;",
+                    [retItem.productId]
+                  );
+                  const pRow = pCheck.rows[0];
+                  const isComboProd = pRow?.is_combo === true;
+                  const compList = isComboProd
+                    ? (Array.isArray(pRow.combo_components) ? pRow.combo_components : (typeof pRow.combo_components === "string" ? JSON.parse(pRow.combo_components) : []))
+                    : [];
+
+                  if (isComboProd && compList.length > 0) {
+                    for (const comp of compList) {
+                      const compIdNum = Number(comp.productId);
+                      const compQty = retItem.quantityReturned * (Number(comp.quantity) || 1);
+                      if (!Number.isFinite(compIdNum) || compQty <= 0) continue;
+                      const compCheck = await client.query(
+                        "SELECT name, codigo, stock_pinamar, stock_montevideo, precio_compra FROM public.products WHERE id = $1;",
+                        [compIdNum]
+                      );
+                      const compRow = compCheck.rows[0];
+                      const curCompBranchStock = depositoDestino === "Montevideo"
+                        ? Number(compRow?.stock_montevideo || 0)
+                        : Number(compRow?.stock_pinamar || 0);
+                      await client.query("SAVEPOINT sp_inv_mov;");
+                      try {
+                        await recordInventoryMovement(
+                          client,
+                          {
+                            productId: compIdNum,
+                            variantId: comp.variantId || null,
+                            sku: compRow?.codigo || null,
+                            productName: compRow?.name || `Componente #${compIdNum}`,
+                            variantName: comp.comboSize || comp.comboColor ? `${comp.comboSize || "Único"} / ${comp.comboColor || "General"}` : null,
+                            quantity: compQty,
+                            movementType: "devolucion_cliente",
+                            stockAnterior: Math.max(0, curCompBranchStock - compQty),
+                            stockPosterior: curCompBranchStock,
+                            sucursalOrigen: depositoDestino,
+                            usuario: "Administrador",
+                            referenciaTipo: "order",
+                            referenciaId: id,
+                            referenciaNumero: `#PED-${id.substring(0, 8).toUpperCase()}`,
+                            entidadAsociada: ord.customer_name || ord.customer_email || "Cliente",
+                            costoUnitario: Number(compRow?.precio_compra || 0),
+                            precioUnitario: retItem.unitPrice,
+                            motivo: `Devolución de factura (Combo ${retItem.sku || pRow?.codigo || retItem.productName}): ${rawReason}`,
+                            observaciones: rawNotes || `Reintegro componente por devolución (${ord.canal || "Web"})`,
+                            estado: "confirmada"
+                          },
+                          { throwOnError: true }
+                        );
+                        await client.query("RELEASE SAVEPOINT sp_inv_mov;");
+                      } catch (spErr) {
+                        await client.query("ROLLBACK TO SAVEPOINT sp_inv_mov;");
+                        console.error("Error recording combo return inventory movement:", spErr);
+                      }
+                    }
+                  } else {
+                    const curBranchStock = depositoDestino === "Montevideo"
+                      ? Number(pRow?.stock_montevideo || 0)
+                      : Number(pRow?.stock_pinamar || 0);
+                    await client.query("SAVEPOINT sp_inv_mov;");
+                    try {
+                      await recordInventoryMovement(
+                        client,
+                        {
+                          productId: Number(retItem.productId),
+                          variantId: retItem.variantId || null,
+                          sku: retItem.sku || pRow?.codigo || null,
+                          productName: pRow?.name || retItem.productName,
+                          variantName: retItem.sizeSelected || retItem.colorSelected ? `${retItem.sizeSelected || "Único"} / ${retItem.colorSelected || "General"}` : null,
+                          quantity: retItem.quantityReturned,
+                          movementType: "devolucion_cliente",
+                          stockAnterior: Math.max(0, curBranchStock - retItem.quantityReturned),
+                          stockPosterior: curBranchStock,
+                          sucursalOrigen: depositoDestino,
+                          usuario: "Administrador",
+                          referenciaTipo: "order",
+                          referenciaId: id,
+                          referenciaNumero: `#PED-${id.substring(0, 8).toUpperCase()}`,
+                          entidadAsociada: ord.customer_name || ord.customer_email || "Cliente",
+                          costoUnitario: retItem.unitCost,
+                          precioUnitario: retItem.unitPrice,
+                          motivo: `Devolución de factura: ${rawReason}`,
+                          observaciones: rawNotes || `Reintegro por devolución (${ord.canal || "Web"})`,
+                          estado: "confirmada"
+                        },
+                        { throwOnError: true }
+                      );
+                      await client.query("RELEASE SAVEPOINT sp_inv_mov;");
+                    } catch (spErr) {
+                      await client.query("ROLLBACK TO SAVEPOINT sp_inv_mov;");
+                      console.error("Error recording return inventory movement:", spErr);
+                    }
+                  }
+                } catch (movErr) {
+                  console.error("Error resolving return inventory movement:", movErr);
+                }
+              }
+            } else {
+              damagedUnitsCount += retItem.quantityReturned;
+              damagedMerchandiseCost += retItem.quantityReturned * retItem.unitCost;
+            }
+          }
+
+          returnRecord = {
+            id: returnId,
+            createdAt: createdAtIso,
+            returnType: isNowTotal ? "total" : "parcial",
+            reason: rawReason,
+            notes: rawNotes || undefined,
+            depositoDestino,
+            refundedProductAmount: Number(refundedProductAmount.toFixed(2)),
+            refundedShippingAmount: Number(refundedShippingAmount.toFixed(2)),
+            retainPlatformFees,
+            refundedCommissionAmount: Number(refundedCommissionAmount.toFixed(2)),
+            refundedMlShippingFeeAmount: Number(refundedMlShippingFeeAmount.toFixed(2)),
+            refundedPaymentFeeAmount: Number(refundedPaymentFeeAmount.toFixed(2)),
+            extraReturnShippingCost: Number(extraReturnShippingCost.toFixed(2)),
+            damagedMerchandiseCost: Number(damagedMerchandiseCost.toFixed(2)),
+            restockedUnitsCount,
+            damagedUnitsCount,
+            items: newReturnedItems,
+            createdBy: "Administrador"
+          };
+
+          const updatedReturns = [...existingReturns, returnRecord];
+          const nextReturnStatus = isNowTotal ? "total" : "parcial";
+          const nextOrderStatus = isNowTotal ? "pedido_reembolsado" : "pago_aprobado";
+
+          await client.query(
+            `UPDATE public.orders
+             SET return_status = $1,
+                 return_details = $2::jsonb,
+                 current_status = $3,
+                 updated_at = NOW()
+             WHERE id = $4;`,
+            [nextReturnStatus, JSON.stringify(updatedReturns), nextOrderStatus, id]
+          );
+
+          await client.query("SAVEPOINT sp_order_status_history;");
+          try {
+            await client.query(
+              `INSERT INTO public.order_status_history (order_id, previous_status, new_status, comment, created_by)
+               VALUES ($1, $2, $3, $4, $5);`,
+              [id, ord.current_status, isNowTotal ? "pedido_reembolsado" : "pago_aprobado (devolucion_parcial)", rawReason, "admin_return"]
+            );
+            await client.query("RELEASE SAVEPOINT sp_order_status_history;");
+          } catch (histErr) {
+            await client.query("ROLLBACK TO SAVEPOINT sp_order_status_history;");
+            console.warn("Non-fatal order_status_history insert warning during return:", histErr);
+          }
+
+          const commitRes = await client.query("COMMIT;");
+          if (commitRes?.command && commitRes.command !== "COMMIT") {
+            throw new Error(`La transacción de devolución no pudo confirmarse (${commitRes.command}).`);
+          }
+        } catch (txErr) {
+          await client.query("ROLLBACK;");
+          throw txErr;
+        } finally {
+          client.release();
+        }
+
+        invalidateDbCache();
+        const dbState = await getDbState(true);
+        currentStoreState = dbState;
+        const updatedOrder = dbState.orders?.find((o: any) => String(o.id) === String(id));
+        return res.json({
+          success: true,
+          message: returnRecord.returnType === "total"
+            ? "Devolución total registrada correctamente. Stock y balances actualizados."
+            : "Devolución parcial registrada correctamente. Stock y balances actualizados.",
+          order: updatedOrder,
+          returnRecord,
+          state: dbState
+        });
+      } else {
+        // Local JSON store fallback
+        const orderIdx = (currentStoreState.orders || []).findIndex((o: any) => String(o.id) === String(id));
+        if (orderIdx === -1) {
+          return res.status(404).json({ success: false, message: "Factura / pedido no encontrado." });
+        }
+        const ord = currentStoreState.orders![orderIdx];
+        if (ord.status !== "pago_aprobado") {
+          return res.status(400).json({ success: false, message: "Solo se pueden devolver facturas aprobadas." });
+        }
+        const itemsList = ord.items || [];
+        const existingReturns = Array.isArray(ord.returns) ? ord.returns : [];
+        const alreadyReturnedByIdx = getOrderReturnedQtyByIndex(ord);
+        const newlyReturnedQtyByIdx = itemsList.map(() => 0);
+        const depositoDestino: "Pinamar" | "Montevideo" =
+          rawDeposito === "Montevideo" ? "Montevideo" : rawDeposito === "Pinamar" ? "Pinamar" : (ord.depositoOrigen === "Montevideo" ? "Montevideo" : "Pinamar");
+
+        const newReturnedItems: any[] = [];
+        for (const reqItem of requestedItems) {
+          const qtyReq = Math.floor(Number(reqItem?.quantityReturned) || 0);
+          if (qtyReq <= 0) continue;
+          const idx = reqItem?.orderItemId
+            ? itemsList.findIndex((it: any) => String(it.id) === String(reqItem.orderItemId))
+            : Number(reqItem?.orderItemIndex ?? -1);
+          if (idx < 0 || !itemsList[idx]) continue;
+          const origQty = Math.max(1, Number(itemsList[idx].quantity) || 1);
+          const remaining = Math.max(0, origQty - (alreadyReturnedByIdx[idx] || 0) - newlyReturnedQtyByIdx[idx]);
+          if (qtyReq > remaining) {
+            return res.status(400).json({ success: false, message: `Cantidad inválida para "${itemsList[idx].productName}".` });
+          }
+          newlyReturnedQtyByIdx[idx] += qtyReq;
+          const unitCost = Number(itemsList[idx].costPrice || 0);
+          const restocked = reqItem?.restocked !== false;
+          newReturnedItems.push({
+            orderItemId: itemsList[idx].id,
+            orderItemIndex: idx,
+            productId: itemsList[idx].productId,
+            variantId: itemsList[idx].variantId,
+            productName: itemsList[idx].productName,
+            sku: itemsList[idx].sku,
+            sizeSelected: itemsList[idx].sizeSelected,
+            colorSelected: itemsList[idx].colorSelected,
+            quantityReturned: qtyReq,
+            unitPrice: Number(itemsList[idx].unitPrice || 0),
+            unitCost,
+            comisionMLPerUnit: Number(itemsList[idx].comisionML || 0),
+            restocked
+          });
+          if (restocked && itemsList[idx].productId) {
+            reintegrateSingleItemStockMemory(itemsList[idx].productId, itemsList[idx].variantId || null, qtyReq, depositoDestino, itemsList[idx].sizeSelected, itemsList[idx].colorSelected);
+          }
+        }
+        if (newReturnedItems.length === 0) {
+          return res.status(400).json({ success: false, message: "Debes seleccionar al menos 1 unidad válida." });
+        }
+        if (currentStoreState.products) {
+          currentStoreState.products = recalculateComboStocks(currentStoreState.products);
+        }
+        const isNowTotal = itemsList.every((it: any, idx: number) => (alreadyReturnedByIdx[idx] || 0) + (newlyReturnedQtyByIdx[idx] || 0) >= Math.max(1, Number(it.quantity) || 1));
+        const origProductNet = Math.max(0, Number(ord.subtotal || 0) - Number(ord.discountAmount || 0) + Number(ord.surchargeAmount || 0));
+        const prevRefundedProd = existingReturns.reduce((a: number, r: any) => a + Number(r.refundedProductAmount || 0), 0);
+        const remainingProdNet = Math.max(0, origProductNet - prevRefundedProd);
+        const refundedProductAmount = isNowTotal
+          ? remainingProdNet
+          : Math.min(remainingProdNet, newReturnedItems.reduce((a, it) => a + it.quantityReturned * it.unitPrice, 0));
+        const damagedMerchandiseCost = newReturnedItems.reduce((a, it) => a + (it.restocked ? 0 : it.quantityReturned * it.unitCost), 0);
+
+        const isML = isMercadoLibreChannel(ord.canal);
+        const origComisionML = isML
+          ? itemsList.reduce((acc: number, it: any) => acc + Math.max(1, Number(it.quantity) || 1) * Number(it.comisionML || 0), 0)
+          : 0;
+        const origMlShippingFee = isML ? Number(ord.mlShippingFee || 0) : 0;
+        const origPaymentFee = Number(ord.paymentFee || 0);
+        const prevRefundedComm = existingReturns.reduce((a: number, r: any) => a + Number(r.refundedCommissionAmount || 0), 0);
+        const prevRefundedMlShip = existingReturns.reduce((a: number, r: any) => a + Number(r.refundedMlShippingFeeAmount || 0), 0);
+        const prevRefundedPayFee = existingReturns.reduce((a: number, r: any) => a + Number(r.refundedPaymentFeeAmount || 0), 0);
+        const refundedCommissionAmount = retainPlatformFees
+          ? 0
+          : Math.min(Math.max(0, origComisionML - prevRefundedComm), Math.max(0, Number(req.body?.refundedCommissionAmount) || 0));
+        const refundedMlShippingFeeAmount = retainPlatformFees
+          ? 0
+          : Math.min(Math.max(0, origMlShippingFee - prevRefundedMlShip), Math.max(0, Number(req.body?.refundedMlShippingFeeAmount) || 0));
+        const refundedPaymentFeeAmount = retainPlatformFees
+          ? 0
+          : Math.min(Math.max(0, origPaymentFee - prevRefundedPayFee), Math.max(0, Number(req.body?.refundedPaymentFeeAmount) || 0));
+
+        const returnRecord = {
+          id: returnId,
+          createdAt: createdAtIso,
+          returnType: isNowTotal ? "total" as const : "parcial" as const,
+          reason: rawReason,
+          notes: rawNotes || undefined,
+          depositoDestino,
+          refundedProductAmount: Number(refundedProductAmount.toFixed(2)),
+          refundedShippingAmount: isNowTotal ? Number(ord.shippingCost || 0) : 0,
+          retainPlatformFees,
+          refundedCommissionAmount: Number(refundedCommissionAmount.toFixed(2)),
+          refundedMlShippingFeeAmount: Number(refundedMlShippingFeeAmount.toFixed(2)),
+          refundedPaymentFeeAmount: Number(refundedPaymentFeeAmount.toFixed(2)),
+          extraReturnShippingCost: Number(extraReturnShippingCost.toFixed(2)),
+          damagedMerchandiseCost: Number(damagedMerchandiseCost.toFixed(2)),
+          restockedUnitsCount: newReturnedItems.filter(i => i.restocked).reduce((a, i) => a + i.quantityReturned, 0),
+          damagedUnitsCount: newReturnedItems.filter(i => !i.restocked).reduce((a, i) => a + i.quantityReturned, 0),
+          items: newReturnedItems,
+          createdBy: "Administrador"
+        };
+
+        const updatedOrder = {
+          ...ord,
+          returnStatus: isNowTotal ? "total" as const : "parcial" as const,
+          status: (isNowTotal ? "pedido_reembolsado" : "pago_aprobado") as any,
+          returns: [...existingReturns, returnRecord],
+          updatedAt: createdAtIso
+        };
+        currentStoreState.orders![orderIdx] = updatedOrder;
+        fs.writeFileSync(STORE_FILE, JSON.stringify(currentStoreState, null, 2), "utf-8");
+        invalidateDbCache();
+        return res.json({ success: true, message: "Devolución registrada correctamente.", order: updatedOrder, returnRecord, state: currentStoreState });
+      }
+    } catch (err: any) {
+      console.error("Error processing order return:", err);
+      return res.status(500).json({ success: false, message: "Error al registrar la devolución.", error: err.message });
     }
   });
 
@@ -12897,9 +13485,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         });
       }
 
-      const nextStatus = parsedMP.status === "approved"
+      const nextStatus = parsedMP.status === "approved" && order.status !== "pedido_reembolsado"
         ? "pago_aprobado"
-        : (parsedMP.status === "rejected" && order.status !== "pago_aprobado" ? "pago_rechazado" : order.status);
+        : (parsedMP.status === "rejected" && order.status !== "pago_aprobado" && order.status !== "pedido_reembolsado" ? "pago_rechazado" : order.status);
 
       const pool = getDbPool();
       if (pool && !dbUnavailable) {
@@ -13263,13 +13851,13 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         } else if (finalOrderState === "pago_rechazado" || finalOrderState === "pago_pendiente") {
           const pool = getDbPool();
           if (pool && !dbUnavailable) {
-            await pool.query("UPDATE public.orders SET current_status = $1, updated_at = NOW() WHERE id = $2 AND current_status != 'pago_aprobado';", [finalOrderState, orderId]);
+            await pool.query("UPDATE public.orders SET current_status = $1, updated_at = NOW() WHERE id = $2 AND current_status NOT IN ('pago_aprobado', 'pedido_reembolsado');", [finalOrderState, orderId]);
             invalidateDbCache();
             console.log(`[DB Sinc] Pedido ${orderId} actualizado con seguridad a estado pendiente/rechazado: ${finalOrderState}`);
           } else {
             if (currentStoreState.orders) {
               currentStoreState.orders = currentStoreState.orders.map(o => {
-                if (o.id === orderId && o.status !== "pago_aprobado") {
+                if (o.id === orderId && o.status !== "pago_aprobado" && o.status !== "pedido_reembolsado") {
                   return { ...o, status: finalOrderState, updatedAt: new Date().toISOString() };
                 }
                 return o;
@@ -13656,12 +14244,12 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         // Update order status to rejected securely
         const pool = getDbPool();
         if (pool && !dbUnavailable) {
-          await pool.query("UPDATE public.orders SET current_status = 'pago_rechazado', updated_at = NOW() WHERE id = $1 AND current_status != 'pago_aprobado';", [orderId]);
+          await pool.query("UPDATE public.orders SET current_status = 'pago_rechazado', updated_at = NOW() WHERE id = $1 AND current_status NOT IN ('pago_aprobado', 'pedido_reembolsado');", [orderId]);
           invalidateDbCache();
         } else {
           if (currentStoreState.orders) {
             currentStoreState.orders = currentStoreState.orders.map(o => {
-              if (o.id === orderId && o.status !== "pago_aprobado") {
+              if (o.id === orderId && o.status !== "pago_aprobado" && o.status !== "pedido_reembolsado") {
                 return { ...o, status: "pago_rechazado" as any, updatedAt: new Date().toISOString() };
               }
               return o;
@@ -13674,12 +14262,12 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         // Update order status to pending securely
         const pool = getDbPool();
         if (pool && !dbUnavailable) {
-          await pool.query("UPDATE public.orders SET current_status = 'pago_pendiente', updated_at = NOW() WHERE id = $1 AND current_status != 'pago_aprobado';", [orderId]);
+          await pool.query("UPDATE public.orders SET current_status = 'pago_pendiente', updated_at = NOW() WHERE id = $1 AND current_status NOT IN ('pago_aprobado', 'pedido_reembolsado');", [orderId]);
           invalidateDbCache();
         } else {
           if (currentStoreState.orders) {
             currentStoreState.orders = currentStoreState.orders.map(o => {
-              if (o.id === orderId && o.status !== "pago_aprobado") {
+              if (o.id === orderId && o.status !== "pago_aprobado" && o.status !== "pedido_reembolsado") {
                 return { ...o, status: "pago_pendiente" as any, updatedAt: new Date().toISOString() };
               }
               return o;

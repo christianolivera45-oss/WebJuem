@@ -1627,6 +1627,20 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
                     };
                   });
                 }}
+                onOrderReturnProcessed={(payload) => {
+                  showAdminToast(payload.message || "Devolución registrada y stock actualizado.", "success");
+                  if (payload.state) {
+                    setStore(payload.state);
+                  } else if (payload.order) {
+                    setStore(prev => ({
+                      ...prev,
+                      orders: (prev.orders || []).map(o => o.id === payload.order!.id ? payload.order! : o)
+                    }));
+                    fetchStoreData(true);
+                  } else {
+                    fetchStoreData(true);
+                  }
+                }}
               />
             ) : adminSection === "bills" ? (
               <DashboardBills

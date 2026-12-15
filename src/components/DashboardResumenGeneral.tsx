@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from "react";
 import { ShopState, Order, Bill } from "../types";
-import { buildProductLookup, calculateOrderFinancials } from "../utils/finance";
+import { buildProductLookup, calculateOrderFinancials, isFinancialActiveStatus } from "../utils/finance";
 import { 
   DollarSign, 
   TrendingUp, 
@@ -76,7 +76,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
   // Period-filtered orders and bills (before branchFilter)
   const periodFilteredData = useMemo(() => {
     const periodOrders = orders
-      .filter(o => o.status === "pago_aprobado")
+      .filter(o => isFinancialActiveStatus(o.status))
       .filter(o => matchesDatePeriod(new Date(o.createdAt)));
 
     const periodBills = bills.filter(b => matchesDatePeriod(new Date(b.date + "T12:00:00")));
@@ -108,6 +108,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
     let cmvUYU = 0;
     let commissionsUYU = 0;
     let mlShippingUYU = 0;
+    let returnExtraUYU = 0;
     let operatingProfitUYU = 0;
     let shippingUYU = 0;
 
@@ -120,6 +121,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       cmvUYU += calc.cmv;
       commissionsUYU += calc.totalCommissions;
       mlShippingUYU += calc.mlShippingFee;
+      returnExtraUYU += calc.extraReturnShippingCost;
       operatingProfitUYU += calc.netOperatingProfit;
       shippingUYU += calc.shippingCost;
     });
@@ -133,7 +135,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       }
     });
 
-    const netCashVsBillsUYU = incomeUYU - commissionsUYU - mlShippingUYU - expenseUYU;
+    const netCashVsBillsUYU = incomeUYU - commissionsUYU - mlShippingUYU - returnExtraUYU - expenseUYU;
     const profitMargin = incomeUYU > 0 ? (operatingProfitUYU / incomeUYU) * 100 : 0;
 
     return {
@@ -141,6 +143,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       cmvUYU,
       commissionsUYU,
       mlShippingUYU,
+      returnExtraUYU,
       operatingProfitUYU,
       shippingUYU,
       expenseUYU,
@@ -170,23 +173,59 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
       reference?: string;
     }> = [];
 
-    // Add Income
+    // Add Income and return/retention impacts
     approvedOrders.forEach(o => {
-      const netAmount = calculateOrderFinancials(o, productLookup).productSalesNet;
-      list.push({
-        id: o.id,
-        date: o.createdAt.split("T")[0],
-        rawDate: o.createdAt,
-        type: "income",
-        title: `Venta Web / Canal: ${o.canal || "Web"}`,
-        subtitle: `Cliente: ${o.customerName}`,
-        amount: netAmount,
-        currency: "UYU",
-        amountUYU: netAmount,
-        branch: o.depositoOrigen || "Pinamar",
-        paymentMethod: o.paymentMethod || "Web",
-        reference: o.id.substring(0, 8)
-      });
+      const calc = calculateOrderFinancials(o, productLookup);
+      if (calc.isTotalReturn) {
+        const lossAmount = Number((calc.nonRefundedPlatformFees + calc.extraReturnShippingCost).toFixed(2));
+        if (lossAmount > 0) {
+          list.push({
+            id: `${o.id}-ret`,
+            date: o.createdAt.split("T")[0],
+            rawDate: o.createdAt,
+            type: "expense",
+            title: `Devolución (${o.canal || "Web"}): Cargos / Flete retenido`,
+            subtitle: `Cliente: ${o.customerName}`,
+            amount: lossAmount,
+            currency: "UYU",
+            amountUYU: lossAmount,
+            branch: o.depositoOrigen || "Pinamar",
+            paymentMethod: o.paymentMethod || "Web",
+            reference: o.id.substring(0, 8)
+          });
+        }
+      } else {
+        list.push({
+          id: o.id,
+          date: o.createdAt.split("T")[0],
+          rawDate: o.createdAt,
+          type: "income",
+          title: `Venta Web / Canal: ${o.canal || "Web"}`,
+          subtitle: `Cliente: ${o.customerName}${calc.isPartialReturn ? " · Devolución parcial" : ""}`,
+          amount: calc.productSalesNet,
+          currency: "UYU",
+          amountUYU: calc.productSalesNet,
+          branch: o.depositoOrigen || "Pinamar",
+          paymentMethod: o.paymentMethod || "Web",
+          reference: o.id.substring(0, 8)
+        });
+        if (calc.extraReturnShippingCost > 0) {
+          list.push({
+            id: `${o.id}-retextra`,
+            date: o.createdAt.split("T")[0],
+            rawDate: o.createdAt,
+            type: "expense",
+            title: `Flete devolución parcial (${o.canal || "Web"})`,
+            subtitle: `Cliente: ${o.customerName}`,
+            amount: calc.extraReturnShippingCost,
+            currency: "UYU",
+            amountUYU: calc.extraReturnShippingCost,
+            branch: o.depositoOrigen || "Pinamar",
+            paymentMethod: o.paymentMethod || "Web",
+            reference: o.id.substring(0, 8)
+          });
+        }
+      }
     });
 
     // Add Expenses (Bills)
@@ -265,7 +304,7 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
     const montevideoRetornoJuem = montevideoTotalCostoArticulos + (0.6 * montevideoGananciaNeta);
 
     const agreement = {
-      ordersCount: montevideoOrders.length,
+      ordersCount: montevideoOrders.filter(o => o.status === "pago_aprobado").length,
       facturadoTotal: montevideoFacturadoTotal,
       totalCostoArticulos: montevideoTotalCostoArticulos,
       totalComisionML: montevideoTotalComisionML,
@@ -686,7 +725,14 @@ export const DashboardResumenGeneral: React.FC<DashboardResumenGeneralProps> = (
                           <tr key={o.id} className="hover:bg-zinc-900/50">
                             <td className="p-2.5 font-mono font-bold text-zinc-300">
                               #{o.id.substring(0, 6).toUpperCase()}
-                              <div className="text-[9px] text-zinc-500 font-sans">{o.createdAt ? o.createdAt.split("T")[0] : ""}</div>
+                              <div className="text-[9px] text-zinc-500 font-sans">
+                                {o.createdAt ? o.createdAt.split("T")[0] : ""}
+                                {calc.hasReturns && (
+                                  <span className="ml-1 text-rose-400 font-semibold">
+                                    ({calc.isTotalReturn ? "Devolución" : "Dev. parcial"})
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="p-2.5 text-zinc-200">
                               {o.customerName}
