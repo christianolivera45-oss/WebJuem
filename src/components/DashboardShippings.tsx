@@ -18,8 +18,15 @@ import {
   ExternalLink,
   ChevronRight,
   AlertCircle,
-  HelpCircle
+  HelpCircle,
+  Eye
 } from "lucide-react";
+import {
+  ShippingLabelFormat,
+  normalizeShippingLabelData,
+  generateCode128Svg,
+  buildPrintableLabelHtml
+} from "../utils/shippingLabelTemplate";
 
 interface DashboardShippingsProps {
   store: ShopState;
@@ -63,10 +70,17 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
 
   // Selection state for printing/viewing label
   const [selectedShipping, setSelectedShipping] = useState<Shipping | null>(null);
+  const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
 
-  // Label UI Customization
-  const [labelTheme, setLabelTheme] = useState<"azul-oro" | "termico">("azul-oro");
-  const [printFormat, setPrintFormat] = useState<"compacto" | "media-hoja" | "completa" | "ticket-a4">("compacto");
+  // Label Print Format
+  const [printFormat, setPrintFormat] = useState<ShippingLabelFormat>("compacto");
+
+  // Auto-select latest shipment when available so preview is immediately useful
+  React.useEffect(() => {
+    if (!selectedShipping && shippings.length > 0) {
+      setSelectedShipping(shippings[0]);
+    }
+  }, [shippings, selectedShipping]);
 
   // Modals
   const [showOriginsModal, setShowOriginsModal] = useState(false);
@@ -422,9 +436,27 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
     };
   }, [origins]);
 
+  const labelData = useMemo(() => {
+    if (!selectedShipping) return null;
+    return normalizeShippingLabelData(selectedShipping, mvdOrigin, pinOrigin);
+  }, [selectedShipping, mvdOrigin, pinOrigin]);
+
+  const labelBarcodeSvg = useMemo(() => {
+    if (!labelData) return "";
+    return generateCode128Svg(labelData.barcodeValue, 32);
+  }, [labelData]);
+
+  const printLogoAbsoluteUrl = useMemo(() => {
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return `${window.location.origin}/juem-logo-print.png`;
+    }
+    return "/juem-logo-print.png";
+  }, []);
+
   // Function to isolatedly trigger printable version of the label
-  const handlePrintLabel = () => {
-    if (!selectedShipping) return;
+  const handlePrintLabel = (targetShipping?: Shipping) => {
+    const shipToPrint = targetShipping || selectedShipping;
+    if (!shipToPrint) return;
 
     const printWindow = window.open("", "_blank");
     if (!printWindow) {
@@ -432,243 +464,22 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
       return;
     }
 
-    // Dynamic style based on print format
-    let printStyles = "";
-    if (printFormat === "compacto") {
-      printStyles = `
-        @page { size: 80mm 150mm; margin: 0; }
-        body { width: 80mm; font-family: 'Courier New', Courier, monospace; color: #000; background: #fff; margin: 0; padding: 4mm; box-sizing: border-box; }
-        .label-container { border: 1px dashed #000; padding: 3mm; height: 100%; display: flex; flex-direction: column; justify-content: space-between; }
-        .title { font-size: 18px; font-weight: bold; text-align: center; border-bottom: 2px solid #000; padding-bottom: 2mm; margin-bottom: 3mm; letter-spacing: 1px; }
-        .subtitle { font-size: 10px; text-align: center; margin-bottom: 4mm; }
-        .badge { display: block; border: 1px solid #000; text-align: center; padding: 1mm 0; font-weight: bold; font-size: 11px; margin-bottom: 4mm; }
-        .section-title { font-size: 11px; font-weight: bold; text-decoration: underline; margin-bottom: 1mm; margin-top: 3mm; }
-        .details { font-size: 10px; line-height: 1.3; margin-bottom: 3mm; }
-        .order-meta { border-top: 1px solid #000; padding-top: 2mm; margin-top: 4mm; font-size: 9px; text-align: center; }
-        .barcode-dummy { font-family: monospace; font-size: 14px; text-align: center; margin-top: 4mm; letter-spacing: 3px; font-weight: bold; }
-      `;
-    } else if (printFormat === "ticket-a4") {
-      printStyles = `
-        @page { size: A4 portrait; margin: 0; }
-        body { font-family: 'Courier New', Courier, monospace; color: #000; background: #fff; margin: 0; padding: 25mm 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; box-sizing: border-box; }
-        .ticket-wrapper { display: flex; flex-direction: column; align-items: center; width: 90mm; }
-        .cut-instruction { font-family: Arial, sans-serif; font-size: 10px; color: #555; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4mm; text-align: center; font-weight: bold; }
-        .label-container { border: 2px dashed #000; padding: 6mm; width: 90mm; background: #fff; box-sizing: border-box; display: flex; flex-direction: column; }
-        .title { font-size: 20px; font-weight: bold; text-align: center; border-bottom: 2px solid #000; padding-bottom: 2mm; margin-bottom: 3mm; letter-spacing: 1px; }
-        .subtitle { font-size: 11px; text-align: center; margin-bottom: 4mm; }
-        .badge { display: block; border: 1px solid #000; text-align: center; padding: 2mm 0; font-weight: bold; font-size: 12px; margin-bottom: 4mm; }
-        .section-title { font-size: 12px; font-weight: bold; text-decoration: underline; margin-bottom: 1.5mm; margin-top: 4mm; }
-        .details { font-size: 11px; line-height: 1.4; margin-bottom: 3.5mm; }
-        .order-meta { border-top: 1px solid #000; padding-top: 3mm; margin-top: 5mm; font-size: 10px; text-align: center; }
-        .barcode-dummy { font-family: monospace; font-size: 16px; text-align: center; margin-top: 5mm; letter-spacing: 3px; font-weight: bold; }
-      `;
-    } else if (printFormat === "media-hoja") {
-      printStyles = `
-        @page { size: A5 landscape; margin: 5mm; }
-        body { font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 10mm; }
-        .label-container { border: 2px solid #000; padding: 6mm; height: 100%; border-radius: 4px; box-sizing: border-box; }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #000; padding-bottom: 3mm; margin-bottom: 5mm; }
-        .title { font-size: 24px; font-weight: 900; letter-spacing: 1px; }
-        .badge { border: 1.5px solid #000; padding: 1mm 3mm; font-weight: bold; font-size: 12px; border-radius: 3px; }
-        .grid { display: grid; grid-template-cols: 1fr 1fr; gap: 6mm; }
-        .section { margin-bottom: 4mm; }
-        .section-title { font-size: 12px; font-weight: bold; text-transform: uppercase; border-bottom: 1px solid #000; padding-bottom: 1mm; margin-bottom: 2mm; color: #333; }
-        .details { font-size: 11px; line-height: 1.4; }
-        .footer { border-top: 1.5px dashed #000; padding-top: 4mm; margin-top: 6mm; display: flex; justify-content: space-between; align-items: center; font-size: 11px; }
-        .barcode-dummy { font-size: 20px; font-family: monospace; letter-spacing: 4px; font-weight: bold; }
-      `;
-    } else {
-      // Full A4 page
-      printStyles = `
-        @page { size: A4 portrait; margin: 15mm; }
-        body { font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; }
-        .label-container { border: 3px solid #000; padding: 10mm; border-radius: 8px; box-sizing: border-box; }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 3px solid #000; padding-bottom: 5mm; margin-bottom: 8mm; }
-        .title { font-size: 32px; font-weight: 900; letter-spacing: 1px; }
-        .badge { border: 2px solid #000; padding: 2mm 5mm; font-weight: bold; font-size: 16px; border-radius: 4px; }
-        .section { margin-bottom: 6mm; }
-        .section-title { font-size: 14px; font-weight: bold; text-transform: uppercase; border-bottom: 2px solid #000; padding-bottom: 2mm; margin-bottom: 3mm; }
-        .details { font-size: 13px; line-height: 1.5; }
-        .grid { display: grid; grid-template-cols: 1fr 1fr; gap: 10mm; }
-        .footer { border-top: 2px dashed #000; padding-top: 6mm; margin-top: 10mm; display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
-        .barcode-dummy { font-size: 24px; font-family: monospace; letter-spacing: 5px; font-weight: bold; }
-      `;
-    }
-
-    const htmlContent = `
-      <html>
-        <head>
-          <title>Imprimir Etiqueta ${selectedShipping.orderNumber}</title>
-          <style>${printStyles}</style>
-        </head>
-        <body>
-          ${printFormat === "ticket-a4" ? `
-            <div class="ticket-wrapper">
-              <div class="cut-instruction">✂️ CORTE POR LA LÍNEA PUNTEADA PARA PEGAR EN EL PAQUETE</div>
-              <div class="label-container">
-                <div style="text-align: center; margin-bottom: 2mm;">
-                  <img src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" alt="JUEM Logo" style="max-height: 14mm; max-width: 60mm; object-fit: contain; display: block; margin: 0 auto;" />
-                </div>
-                <div class="subtitle">Tienda de Indumentaria & Accesorios</div>
-                <div class="badge">ETIQUETA DE ENVÍO</div>
-                
-                <div class="section-title">REMITENTE</div>
-                <div class="details" style="line-height: 1.35; margin-bottom: 3px;">
-                  <div style="margin-bottom: 5px;">
-                    <strong>${mvdOrigin.name}</strong><br/>
-                    📍 ${mvdOrigin.address}<br/>
-                    📞 ${mvdOrigin.contact}
-                  </div>
-                  <div style="border-top: 1px dashed #aaa; padding-top: 4px; margin-top: 4px;">
-                    <strong>${pinOrigin.name}</strong><br/>
-                    📍 ${pinOrigin.address}<br/>
-                    📞 ${pinOrigin.contact}
-                  </div>
-                </div>
-                
-                <div class="section-title">DESTINATARIO (CLIENTE)</div>
-                <div class="details">
-                  <strong>${selectedShipping.customerName}</strong><br/>
-                  📍 <strong>${selectedShipping.deliveryAddress}</strong><br/>
-                  Tel: ${selectedShipping.customerPhone || "Sin registrar"}<br/>
-                  Horario: ${selectedShipping.deliveryHours || "No especificado"}
-                </div>
-                
-                ${selectedShipping.comments ? `
-                  <div class="section-title">NOTAS / COMENTARIOS</div>
-                  <div class="details" style="font-style: italic;">${selectedShipping.comments}</div>
-                ` : ""}
-                
-                <div class="order-meta">
-                  <strong>PEDIDO: ${selectedShipping.orderNumber}</strong><br/>
-                  Fecha: ${selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}<br/>
-                  Origen: ${selectedShipping.branch}
-                </div>
-                <div class="barcode-dummy">||| | | |||| | | ||| | |||</div>
-              </div>
-            </div>
-          ` : `
-            <div class="label-container">
-              ${printFormat === "compacto" ? `
-                <div style="text-align: center; margin-bottom: 2mm;">
-                  <img src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" alt="JUEM Logo" style="max-height: 10mm; max-width: 50mm; object-fit: contain; display: block; margin: 0 auto;" />
-                </div>
-                <div class="subtitle">Tienda de Indumentaria & Accesorios</div>
-                <div class="badge">ETIQUETA DE ENVÍO</div>
-                
-                <div class="section-title">REMITENTE</div>
-                <div class="details" style="line-height: 1.35; margin-bottom: 3px;">
-                  <div style="margin-bottom: 5px;">
-                    <strong>${mvdOrigin.name}</strong><br/>
-                    📍 ${mvdOrigin.address}<br/>
-                    📞 ${mvdOrigin.contact}
-                  </div>
-                  <div style="border-top: 1px dashed #aaa; padding-top: 4px; margin-top: 4px;">
-                    <strong>${pinOrigin.name}</strong><br/>
-                    📍 ${pinOrigin.address}<br/>
-                    📞 ${pinOrigin.contact}
-                  </div>
-                </div>
-                
-                <div class="section-title">DESTINATARIO (CLIENTE)</div>
-                <div class="details">
-                  <strong>${selectedShipping.customerName}</strong><br/>
-                  📍 <strong>${selectedShipping.deliveryAddress}</strong><br/>
-                  Tel: ${selectedShipping.customerPhone || "Sin registrar"}<br/>
-                  Horario: ${selectedShipping.deliveryHours || "No especificado"}
-                </div>
-                
-                ${selectedShipping.comments ? `
-                  <div class="section-title">NOTAS / COMENTARIOS</div>
-                  <div class="details">${selectedShipping.comments}</div>
-                ` : ""}
-                
-                <div class="order-meta">
-                  <strong>PEDIDO: ${selectedShipping.orderNumber}</strong> | Fecha: ${selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}
-                </div>
-                <div class="barcode-dummy">||| | | |||| | | ||| | |||</div>
-              ` : `
-                <div class="header">
-                  <div style="display: flex; align-items: center; gap: 12px;">
-                    <img src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" alt="JUEM Logo" style="max-height: 16mm; max-width: 55mm; object-fit: contain;" />
-                    <div>
-                      <div style="font-size:11px; color:#555; font-weight: bold; margin-top: 4px;">TIENDA DE INDUMENTARIA & ACCESORIOS</div>
-                    </div>
-                  </div>
-                  <div class="badge">ETIQUETA DE ENVÍO</div>
-                </div>
-                
-                <div class="grid">
-                  <div>
-                    <div class="section">
-                      <div class="section-title">REMITENTE (ORIGEN)</div>
-                      <div class="details" style="display: flex; flex-direction: column; gap: 8px;">
-                        <div>
-                          <strong style="font-size:13px; display:block; margin-bottom: 2px;">${mvdOrigin.name}</strong>
-                          <span style="font-size:11px; display:block; color: #444;">📍 ${mvdOrigin.address}</span>
-                          <span style="font-size:11px; display:block; color: #444;">📞 Tel: ${mvdOrigin.contact}</span>
-                        </div>
-                        <div style="border-top: 1px dashed #ccc; padding-top: 6px; margin-top: 2px;">
-                          <strong style="font-size:13px; display:block; margin-bottom: 2px;">${pinOrigin.name}</strong>
-                          <span style="font-size:11px; display:block; color: #444;">📍 ${pinOrigin.address}</span>
-                          <span style="font-size:11px; display:block; color: #444;">📞 Tel: ${pinOrigin.contact}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  
-                  <div>
-                    <div class="section">
-                      <div class="section-title">DESTINATARIO (ENTREGA)</div>
-                      <div class="details">
-                        <strong style="font-size:15px;">👤 ${selectedShipping.customerName}</strong><br/>
-                        <span style="font-size:13px; display:block; margin:4px 0; font-weight:bold;">📍 ${selectedShipping.deliveryAddress}</span>
-                        <span style="font-size:12px; display:block; margin:2px 0;">📞 Teléfono: ${selectedShipping.customerPhone || "Sin registrar"}</span>
-                        <span style="font-size:12px; display:block; margin:2px 0;">🕒 Horario: ${selectedShipping.deliveryHours || "No especificado"}</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                
-                ${selectedShipping.comments ? `
-                  <div class="section" style="margin-top: 4mm;">
-                    <div class="section-title">OBSERVACIONES / DETALLES ESPECIALES</div>
-                    <div class="details" style="font-style: italic; background:#f9f9f9; padding:3mm; border-left:3px solid #000;">
-                      ${selectedShipping.comments}
-                    </div>
-                  </div>
-                ` : ""}
-                
-                <div class="footer">
-                  <div>
-                    <strong>N° PEDIDO:</strong> ${selectedShipping.orderNumber}<br/>
-                    <strong>FECHA DE REPARTO:</strong> ${selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}<br/>
-                    <strong>ORIGEN:</strong> Sucursal ${selectedShipping.branch}
-                  </div>
-                  <div style="text-align:right;">
-                    <div class="barcode-dummy">||| | | |||| | | ||| | |||</div>
-                    <span style="font-size:10px; font-family:monospace;">${selectedShipping.id.substring(0, 8).toUpperCase()}</span>
-                  </div>
-                </div>
-              `}
-            </div>
-          `}
-          <script>
-            window.onload = function() {
-              window.print();
-              setTimeout(function() { window.close(); }, 500);
-            };
-          </script>
-        </body>
-      </html>
-    `;
+    const htmlContent = buildPrintableLabelHtml({
+      shipping: shipToPrint,
+      mvdOrigin,
+      pinOrigin,
+      printFormat,
+      logoUrl: printLogoAbsoluteUrl,
+      mode: "print"
+    });
 
     printWindow.document.write(htmlContent);
     printWindow.document.close();
   };
 
-  const handleDownloadPDF = () => {
-    if (!selectedShipping) return;
+  const handleDownloadPDF = (targetShipping?: Shipping) => {
+    const shipToDownload = targetShipping || selectedShipping;
+    if (!shipToDownload) return;
 
     const printWindow = window.open("", "_blank");
     if (!printWindow) {
@@ -676,298 +487,14 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
       return;
     }
 
-    // Dynamic style based on print format
-    let printStyles = "";
-    if (printFormat === "compacto") {
-      printStyles = `
-        @page { size: 80mm 150mm; margin: 0; }
-        body { width: 80mm; font-family: 'Courier New', Courier, monospace; color: #000; background: #fff; margin: 0; padding: 4mm; box-sizing: border-box; }
-        .label-container { border: 1px dashed #000; padding: 3mm; height: 100%; display: flex; flex-direction: column; justify-content: space-between; }
-        .title { font-size: 18px; font-weight: bold; text-align: center; border-bottom: 2px solid #000; padding-bottom: 2mm; margin-bottom: 3mm; letter-spacing: 1px; }
-        .subtitle { font-size: 10px; text-align: center; margin-bottom: 4mm; }
-        .badge { display: block; border: 1px solid #000; text-align: center; padding: 1mm 0; font-weight: bold; font-size: 11px; margin-bottom: 4mm; }
-        .section-title { font-size: 11px; font-weight: bold; text-decoration: underline; margin-bottom: 1mm; margin-top: 3mm; }
-        .details { font-size: 10px; line-height: 1.3; margin-bottom: 3mm; }
-        .order-meta { border-top: 1px solid #000; padding-top: 2mm; margin-top: 4mm; font-size: 9px; text-align: center; }
-        .barcode-dummy { font-family: monospace; font-size: 14px; text-align: center; margin-top: 4mm; letter-spacing: 3px; font-weight: bold; }
-      `;
-    } else if (printFormat === "ticket-a4") {
-      printStyles = `
-        @page { size: A4 portrait; margin: 0; }
-        body { font-family: 'Courier New', Courier, monospace; color: #000; background: #fff; margin: 0; padding: 25mm 0; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; box-sizing: border-box; }
-        .ticket-wrapper { display: flex; flex-direction: column; align-items: center; width: 90mm; }
-        .cut-instruction { font-family: Arial, sans-serif; font-size: 10px; color: #555; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 4mm; text-align: center; font-weight: bold; }
-        .label-container { border: 2px dashed #000; padding: 6mm; width: 90mm; background: #fff; box-sizing: border-box; display: flex; flex-direction: column; }
-        .title { font-size: 20px; font-weight: bold; text-align: center; border-bottom: 2px solid #000; padding-bottom: 2mm; margin-bottom: 3mm; letter-spacing: 1px; }
-        .subtitle { font-size: 11px; text-align: center; margin-bottom: 4mm; }
-        .badge { display: block; border: 1px solid #000; text-align: center; padding: 2mm 0; font-weight: bold; font-size: 12px; margin-bottom: 4mm; }
-        .section-title { font-size: 12px; font-weight: bold; text-decoration: underline; margin-bottom: 1.5mm; margin-top: 4mm; }
-        .details { font-size: 11px; line-height: 1.4; margin-bottom: 3.5mm; }
-        .order-meta { border-top: 1px solid #000; padding-top: 3mm; margin-top: 5mm; font-size: 10px; text-align: center; }
-        .barcode-dummy { font-family: monospace; font-size: 16px; text-align: center; margin-top: 5mm; letter-spacing: 3px; font-weight: bold; }
-      `;
-    } else if (printFormat === "media-hoja") {
-      printStyles = `
-        @page { size: A5 landscape; margin: 5mm; }
-        body { font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 10mm; }
-        .label-container { border: 2px solid #000; padding: 6mm; height: 100%; border-radius: 4px; box-sizing: border-box; }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #000; padding-bottom: 3mm; margin-bottom: 5mm; }
-        .title { font-size: 24px; font-weight: 900; letter-spacing: 1px; }
-        .badge { border: 1.5px solid #000; padding: 1mm 3mm; font-weight: bold; font-size: 12px; border-radius: 3px; }
-        .grid { display: grid; grid-template-cols: 1fr 1fr; gap: 6mm; }
-        .section { margin-bottom: 4mm; }
-        .section-title { font-size: 12px; font-weight: bold; text-transform: uppercase; border-bottom: 1px solid #000; padding-bottom: 1mm; margin-bottom: 2mm; color: #333; }
-        .details { font-size: 11px; line-height: 1.4; }
-        .footer { border-top: 1.5px dashed #000; padding-top: 4mm; margin-top: 6mm; display: flex; justify-content: space-between; align-items: center; font-size: 11px; }
-        .barcode-dummy { font-size: 20px; font-family: monospace; letter-spacing: 4px; font-weight: bold; }
-      `;
-    } else {
-      // Full A4 page
-      printStyles = `
-        @page { size: A4 portrait; margin: 15mm; }
-        body { font-family: Arial, sans-serif; color: #000; background: #fff; margin: 0; padding: 0; }
-        .label-container { border: 3px solid #000; padding: 10mm; border-radius: 8px; box-sizing: border-box; }
-        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 3px solid #000; padding-bottom: 5mm; margin-bottom: 8mm; }
-        .title { font-size: 32px; font-weight: 900; letter-spacing: 1px; }
-        .badge { border: 2px solid #000; padding: 2mm 5mm; font-weight: bold; font-size: 16px; border-radius: 4px; }
-        .section { margin-bottom: 6mm; }
-        .section-title { font-size: 14px; font-weight: bold; text-transform: uppercase; border-bottom: 2px solid #000; padding-bottom: 2mm; margin-bottom: 3mm; }
-        .details { font-size: 13px; line-height: 1.5; }
-        .grid { display: grid; grid-template-cols: 1fr 1fr; gap: 10mm; }
-        .footer { border-top: 2px dashed #000; padding-top: 6mm; margin-top: 10mm; display: flex; justify-content: space-between; align-items: center; font-size: 12px; }
-        .barcode-dummy { font-size: 24px; font-family: monospace; letter-spacing: 5px; font-weight: bold; }
-      `;
-    }
-
-    const htmlContent = `
-      <html>
-        <head>
-          <title>Descargar Etiqueta ${selectedShipping.orderNumber}</title>
-          <style>
-            ${printStyles}
-            /* Extra wrapper styles to ensure clean layout for html2pdf */
-            #label-container {
-              width: ${printFormat === "compacto" ? "80mm" : printFormat === "ticket-a4" ? "90mm" : printFormat === "media-hoja" ? "190mm" : "180mm"};
-              margin: 0 auto;
-              background: #fff;
-              box-sizing: border-box;
-            }
-          </style>
-          <script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
-        </head>
-        <body style="margin:0; padding:0; background:#f4f4f5;">
-          <div id="label-container">
-            ${printFormat === "ticket-a4" ? `
-              <div class="ticket-wrapper">
-                <div class="cut-instruction">✂️ CORTE POR LA LÍNEA PUNTEADA PARA PEGAR EN EL PAQUETE</div>
-                <div class="label-container">
-                  <div style="text-align: center; margin-bottom: 2mm;">
-                    <img src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" alt="JUEM Logo" style="max-height: 14mm; max-width: 60mm; object-fit: contain; display: block; margin: 0 auto;" />
-                  </div>
-                  <div class="subtitle">Tienda de Indumentaria & Accesorios</div>
-                  <div class="badge">ETIQUETA DE ENVÍO</div>
-                  
-                  <div class="section-title">REMITENTE</div>
-                  <div class="details" style="line-height: 1.35; margin-bottom: 3px;">
-                    <div style="margin-bottom: 5px;">
-                      <strong>${mvdOrigin.name}</strong><br/>
-                      📍 ${mvdOrigin.address}<br/>
-                      📞 ${mvdOrigin.contact}
-                    </div>
-                    <div style="border-top: 1px dashed #aaa; padding-top: 4px; margin-top: 4px;">
-                      <strong>${pinOrigin.name}</strong><br/>
-                      📍 ${pinOrigin.address}<br/>
-                      📞 ${pinOrigin.contact}
-                    </div>
-                  </div>
-                  
-                  <div class="section-title">DESTINATARIO (CLIENTE)</div>
-                  <div class="details">
-                    <strong>${selectedShipping.customerName}</strong><br/>
-                    📍 <strong>${selectedShipping.deliveryAddress}</strong><br/>
-                    Tel: ${selectedShipping.customerPhone || "Sin registrar"}<br/>
-                    Horario: ${selectedShipping.deliveryHours || "No especificado"}
-                  </div>
-                  
-                  ${selectedShipping.comments ? `
-                    <div class="section-title">NOTAS / COMENTARIOS</div>
-                    <div class="details" style="font-style: italic;">${selectedShipping.comments}</div>
-                  ` : ""}
-                  
-                  <div class="order-meta">
-                    <strong>PEDIDO: ${selectedShipping.orderNumber}</strong><br/>
-                    Fecha: ${selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}<br/>
-                    Origen: ${selectedShipping.branch}
-                  </div>
-                  <div class="barcode-dummy">||| | | |||| | | ||| | |||</div>
-                </div>
-              </div>
-            ` : `
-              <div class="label-container">
-                ${printFormat === "compacto" ? `
-                  <div style="text-align: center; margin-bottom: 2mm;">
-                    <img src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" alt="JUEM Logo" style="max-height: 10mm; max-width: 50mm; object-fit: contain; display: block; margin: 0 auto;" />
-                  </div>
-                  <div class="subtitle">Tienda de Indumentaria & Accesorios</div>
-                  <div class="badge">ETIQUETA DE ENVÍO</div>
-                  
-                  <div class="section-title">REMITENTE</div>
-                  <div class="details" style="line-height: 1.35; margin-bottom: 3px;">
-                    <div style="margin-bottom: 5px;">
-                      <strong>${mvdOrigin.name}</strong><br/>
-                      📍 ${mvdOrigin.address}<br/>
-                      📞 ${mvdOrigin.contact}
-                    </div>
-                    <div style="border-top: 1px dashed #aaa; padding-top: 4px; margin-top: 4px;">
-                      <strong>${pinOrigin.name}</strong><br/>
-                      📍 ${pinOrigin.address}<br/>
-                      📞 ${pinOrigin.contact}
-                    </div>
-                  </div>
-                  
-                  <div class="section-title">DESTINATARIO (CLIENTE)</div>
-                  <div class="details">
-                    <strong>${selectedShipping.customerName}</strong><br/>
-                    📍 <strong>${selectedShipping.deliveryAddress}</strong><br/>
-                    Tel: ${selectedShipping.customerPhone || "Sin registrar"}<br/>
-                    Horario: ${selectedShipping.deliveryHours || "No especificado"}
-                  </div>
-                  
-                  ${selectedShipping.comments ? `
-                    <div class="section-title">NOTAS / COMENTARIOS</div>
-                    <div class="details">${selectedShipping.comments}</div>
-                  ` : ""}
-                  
-                  <div class="order-meta">
-                    <strong>PEDIDO: ${selectedShipping.orderNumber}</strong> | Fecha: ${selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}
-                  </div>
-                  <div class="barcode-dummy">||| | | |||| | | ||| | |||</div>
-                ` : `
-                  <div class="header">
-                    <div style="display: flex; align-items: center; gap: 12px;">
-                      <img src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" alt="JUEM Logo" style="max-height: 16mm; max-width: 55mm; object-fit: contain;" />
-                      <div>
-                        <div style="font-size:11px; color:#555; font-weight: bold; margin-top: 4px;">TIENDA DE INDUMENTARIA & ACCESORIOS</div>
-                      </div>
-                    </div>
-                    <div class="badge">ETIQUETA DE ENVÍO</div>
-                  </div>
-                  
-                  <div class="grid">
-                    <div>
-                      <div class="section">
-                        <div class="section-title">REMITENTE (ORIGEN)</div>
-                        <div class="details" style="display: flex; flex-direction: column; gap: 8px;">
-                          <div>
-                            <strong style="font-size:13px; display:block; margin-bottom: 2px;">${mvdOrigin.name}</strong>
-                            <span style="font-size:11px; display:block; color: #444;">📍 ${mvdOrigin.address}</span>
-                            <span style="font-size:11px; display:block; color: #444;">📞 Tel: ${mvdOrigin.contact}</span>
-                          </div>
-                          <div style="border-top: 1px dashed #ccc; padding-top: 6px; margin-top: 2px;">
-                            <strong style="font-size:13px; display:block; margin-bottom: 2px;">${pinOrigin.name}</strong>
-                            <span style="font-size:11px; display:block; color: #444;">📍 ${pinOrigin.address}</span>
-                            <span style="font-size:11px; display:block; color: #444;">📞 Tel: ${pinOrigin.contact}</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                    
-                    <div>
-                      <div class="section">
-                        <div class="section-title">DESTINATARIO (ENTREGA)</div>
-                        <div class="details">
-                          <strong style="font-size:15px;">👤 ${selectedShipping.customerName}</strong><br/>
-                          <span style="font-size:13px; display:block; margin:4px 0; font-weight:bold;">📍 ${selectedShipping.deliveryAddress}</span>
-                          <span style="font-size:12px; display:block; margin:2px 0;">📞 Teléfono: ${selectedShipping.customerPhone || "Sin registrar"}</span>
-                          <span style="font-size:12px; display:block; margin:2px 0;">🕒 Horario: ${selectedShipping.deliveryHours || "No especificado"}</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  
-                  ${selectedShipping.comments ? `
-                    <div class="section" style="margin-top: 4mm;">
-                      <div class="section-title">OBSERVACIONES / DETALLES ESPECIALES</div>
-                      <div class="details" style="font-style: italic; background:#f9f9f9; padding:3mm; border-left:3px solid #000;">
-                        ${selectedShipping.comments}
-                      </div>
-                    </div>
-                  ` : ""}
-                  
-                  <div class="footer">
-                    <div>
-                      <strong>N° PEDIDO:</strong> ${selectedShipping.orderNumber}<br/>
-                      <strong>FECHA DE REPARTO:</strong> ${selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}<br/>
-                      <strong>ORIGEN:</strong> Sucursal ${selectedShipping.branch}
-                    </div>
-                    <div style="text-align:right;">
-                      <div class="barcode-dummy">||| | | |||| | | ||| | |||</div>
-                      <span style="font-size:10px; font-family:monospace;">${selectedShipping.id.substring(0, 8).toUpperCase()}</span>
-                    </div>
-                  </div>
-                `}
-              </div>
-            `}
-          </div>
-
-          <script>
-            window.onload = function() {
-              var element = document.getElementById('label-container');
-              
-              var format = 'a4';
-              var orientation = 'portrait';
-              var marginValue = 5;
-              
-              if ('${printFormat}' === 'compacto') {
-                format = [80, 150];
-                marginValue = 0;
-              } else if ('${printFormat}' === 'ticket-a4') {
-                format = 'a4';
-                marginValue = 10;
-              } else if ('${printFormat}' === 'media-hoja') {
-                format = 'a5';
-                orientation = 'landscape';
-                marginValue = 5;
-              }
-              
-              var opt = {
-                margin: marginValue,
-                filename: 'Etiqueta_${selectedShipping.orderNumber}.pdf',
-                image: { type: 'jpeg', quality: 0.98 },
-                html2canvas: { scale: 2.5, useCORS: true, logging: false },
-                jsPDF: { unit: 'mm', format: format, orientation: orientation }
-              };
-              
-              // Create loading overlay
-              var overlay = document.createElement('div');
-              overlay.style.position = 'fixed';
-              overlay.style.top = '0';
-              overlay.style.left = '0';
-              overlay.style.width = '100%';
-              overlay.style.height = '100%';
-              overlay.style.background = 'rgba(15, 23, 42, 0.9)';
-              overlay.style.display = 'flex';
-              overlay.style.flexDirection = 'column';
-              overlay.style.justifyContent = 'center';
-              overlay.style.alignItems = 'center';
-              overlay.style.fontFamily = 'system-ui, -apple-system, sans-serif';
-              overlay.style.color = '#f4ead7';
-              overlay.style.zIndex = '99999';
-              overlay.innerHTML = '<div style="font-size: 18px; font-weight: bold; margin-bottom: 8px;">Generando PDF de la Etiqueta...</div><div style="font-size: 13px; color: #94a3b8;">Por favor, espere un momento.</div>';
-              document.body.appendChild(overlay);
-
-              html2pdf().set(opt).from(element).save().then(function() {
-                overlay.innerHTML = '<div style="font-size: 18px; font-weight: bold; margin-bottom: 8px; color: #10b981;">¡PDF descargado con éxito!</div><div style="font-size: 13px; color: #94a3b8;">Cerrando esta pestaña...</div>';
-                setTimeout(function() { window.close(); }, 1200);
-              }).catch(function(err) {
-                console.error('Error generating PDF:', err);
-                overlay.innerHTML = '<div style="font-size: 18px; font-weight: bold; margin-bottom: 8px; color: #ef4444;">Error al generar el PDF</div><div style="font-size: 13px; color: #94a3b8;">Haga clic en Ctrl+P para guardar como PDF manualmente.</div>';
-              });
-            };
-          </script>
-        </body>
-      </html>
-    `;
+    const htmlContent = buildPrintableLabelHtml({
+      shipping: shipToDownload,
+      mvdOrigin,
+      pinOrigin,
+      printFormat,
+      logoUrl: printLogoAbsoluteUrl,
+      mode: "pdf"
+    });
 
     printWindow.document.write(htmlContent);
     printWindow.document.close();
@@ -1243,36 +770,16 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
               </button>
             </div>
 
-            {/* Label style and Print Size Selectors */}
+            {/* Format selection */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px]">
-              {/* Style selection */}
-              <div className="flex bg-zinc-900 rounded border border-zinc-800 p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setLabelTheme("azul-oro")}
-                  className={`px-2 py-1 text-[9px] font-bold rounded ${
-                    labelTheme === "azul-oro" ? "bg-amber-550 text-zinc-950" : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  Azul & Oro (Marca)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLabelTheme("termico")}
-                  className={`px-2 py-1 text-[9px] font-bold rounded ${
-                    labelTheme === "termico" ? "bg-amber-550 text-zinc-950" : "text-zinc-400 hover:text-zinc-200"
-                  }`}
-                >
-                  Térmico B&N
-                </button>
-              </div>
-
-              {/* Format selection */}
+              <span className="text-[10px] font-semibold text-zinc-400">
+                Papel blanco B&amp;N
+              </span>
               <div className="flex bg-zinc-900 rounded border border-zinc-800 p-0.5 overflow-x-auto max-w-full">
                 <button
                   type="button"
                   onClick={() => setPrintFormat("compacto")}
-                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap ${
+                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap cursor-pointer ${
                     printFormat === "compacto" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
@@ -1281,16 +788,16 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                 <button
                   type="button"
                   onClick={() => setPrintFormat("ticket-a4")}
-                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap ${
+                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap cursor-pointer ${
                     printFormat === "ticket-a4" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  Ticket en A4 ✂️
+                  Ticket en A4
                 </button>
                 <button
                   type="button"
                   onClick={() => setPrintFormat("media-hoja")}
-                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap ${
+                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap cursor-pointer ${
                     printFormat === "media-hoja" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
@@ -1299,7 +806,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                 <button
                   type="button"
                   onClick={() => setPrintFormat("completa")}
-                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap ${
+                  className={`px-2 py-1 text-[9px] font-bold rounded whitespace-nowrap cursor-pointer ${
                     printFormat === "completa" ? "bg-zinc-700 text-white" : "text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
@@ -1310,154 +817,215 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
           </div>
 
           {/* Ticket preview card itself */}
-          {!selectedShipping ? (
+          {!selectedShipping || !labelData ? (
             <div className="bg-zinc-900/40 border border-dashed border-zinc-800 rounded-xl p-10 text-center text-zinc-500 flex flex-col items-center justify-center space-y-3 min-h-[350px]">
               <Truck className="h-10 w-10 text-zinc-700" />
               <p className="text-xs max-w-xs leading-relaxed">
-                Seleccione un envío del registro para cargar la ticket-card térmica de entrega
+                Seleccione un envío del registro para cargar la etiqueta de despacho
               </p>
             </div>
           ) : (
             <div className="space-y-4">
-              {/* Thermal / Color mockup card */}
-              <div id="thermal-label-card-container" className={`rounded-2xl border p-5 shadow-lg relative select-none ${
-                labelTheme === "azul-oro" 
-                  ? "bg-gradient-to-br from-zinc-950 to-indigo-950/85 border-amber-500/30 text-zinc-200" 
-                  : "bg-white border-zinc-900 text-black shadow-inner font-mono"
-              }`}>
-                {/* Gold Accent Corner (Azul-oro only) */}
-                {labelTheme === "azul-oro" && (
-                  <div className="absolute top-0 right-0 h-16 w-16 bg-gradient-to-br from-transparent to-amber-500/10 rounded-tr-2xl overflow-hidden pointer-events-none" />
-                )}
-
-                {/* LOGO AND BRAND HEADER */}
-                <div className="text-center pb-4 border-b border-dashed border-zinc-800/60 flex flex-col items-center justify-center">
-                  {labelTheme === "azul-oro" ? (
-                    <>
-                      <div className="flex items-center justify-center mb-1 bg-zinc-950/40 p-2 rounded-xl border border-zinc-800/50">
-                        <img 
-                          src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" 
-                          alt="JUEM Logo" 
-                          className="h-10 max-w-[180px] object-contain brightness-110 contrast-125"
-                          referrerPolicy="no-referrer"
-                        />
-                      </div>
-                      <span className="text-[8px] uppercase tracking-wider text-zinc-400 block font-sans mt-1">
-                        TIENDA DE INDUMENTARIA & ACCESORIOS
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <div className="flex items-center justify-center mb-1">
-                        <img 
-                          src="https://res.cloudinary.com/dwqzjqjwz/image/upload/v1781632379/ventas_juem_cloudinary/vsjhahrwh1thtwiwzbia.png" 
-                          alt="JUEM Logo" 
-                          className="h-12 max-w-[180px] object-contain filter grayscale"
-                          referrerPolicy="no-referrer"
-                        />
-                      </div>
-                      <span className="text-[9px] font-bold tracking-wider block mt-1">
-                        TICKET TÉRMICO DE DESPACHO
-                      </span>
-                    </>
-                  )}
-                  
-                  {/* LABEL BADGE */}
-                  <span className={`inline-block text-[9px] uppercase font-bold tracking-widest px-3 py-1 rounded-full mt-3 ${
-                    labelTheme === "azul-oro" 
-                      ? "bg-amber-500/10 text-amber-400 border border-amber-500/30" 
-                      : "bg-black text-white px-4 border border-black"
-                  }`}>
-                    ETIQUETA DE ENVÍO
-                  </span>
-                </div>
-
-                <div className="py-4 space-y-4 text-xs">
-                  {/* SENDER INFO */}
-                  <div className="space-y-1">
-                    <span className={`text-[9px] font-extrabold uppercase tracking-wider ${
-                      labelTheme === "azul-oro" ? "text-amber-500" : "text-zinc-600 underline"
-                    }`}>
-                      REMITENTE:
-                    </span>
-                    <div className="leading-relaxed pl-1 space-y-2">
-                      <div>
-                        <strong className="block text-[11px] font-bold">{mvdOrigin.name}</strong>
-                        <span className="opacity-80 block text-[9px]">📍 {mvdOrigin.address}</span>
-                        <span className="opacity-80 block text-[9px]">📞 {mvdOrigin.contact}</span>
-                      </div>
-                      <div className={`border-t pt-1.5 ${
-                        labelTheme === "azul-oro" ? "border-zinc-800/60" : "border-zinc-200"
-                      }`}>
-                        <strong className="block text-[11px] font-bold">{pinOrigin.name}</strong>
-                        <span className="opacity-80 block text-[9px]">📍 {pinOrigin.address}</span>
-                        <span className="opacity-80 block text-[9px]">📞 {pinOrigin.contact}</span>
-                      </div>
+              {/* Crisp white-paper B&W logistics label preview */}
+              <div
+                id="thermal-label-card-container"
+                className="bg-white text-black border-[1.5px] border-black p-4 shadow-sm select-none font-sans tabular-nums space-y-3"
+                style={{ fontFamily: "'Inter', system-ui, -apple-system, 'Segoe UI', Arial, Helvetica, sans-serif" }}
+              >
+                {/* A. ENCABEZADO */}
+                <div className="flex items-center justify-between gap-3 border-b-[1.5px] border-black pb-2.5">
+                  <div className="flex items-center shrink-0">
+                    <img
+                      src="/juem-logo-print.png"
+                      alt="JUEM"
+                      className="h-11 w-auto max-w-[110px] object-contain bg-white"
+                      referrerPolicy="no-referrer"
+                    />
+                  </div>
+                  <div className="text-right flex flex-col items-end gap-1">
+                    <div className="text-[13px] font-extrabold tracking-wide leading-tight text-black uppercase">
+                      TICKET DE DESPACHO
+                    </div>
+                    <div className="inline-block border border-black px-2 py-0.5 text-[9px] font-extrabold tracking-widest uppercase text-black bg-white">
+                      ETIQUETA DE ENVÍO
                     </div>
                   </div>
+                </div>
 
-                  {/* DESTINATARIO INFO */}
-                  <div className="space-y-1">
-                    <span className={`text-[9px] font-extrabold uppercase tracking-wider ${
-                      labelTheme === "azul-oro" ? "text-amber-500" : "text-zinc-600 underline"
-                    }`}>
-                      DESTINATARIO (ENTREGA):
-                    </span>
-                    <div className="leading-relaxed pl-1 space-y-0.5">
-                      <strong className="block text-sm">👤 {selectedShipping.customerName}</strong>
-                      <span className="font-extrabold block text-[11px] opacity-90">📍 {selectedShipping.deliveryAddress}</span>
-                      <span className="opacity-85 block text-[10px]">📞 Tel: {selectedShipping.customerPhone || "Sin registrar"}</span>
-                      {selectedShipping.deliveryHours && (
-                        <span className="opacity-85 block text-[10px]">🕒 Horario: {selectedShipping.deliveryHours}</span>
+                {/* B. REMITENTE */}
+                <div className="border-b border-zinc-300 pb-2.5">
+                  <div className="text-[9px] font-extrabold uppercase tracking-widest text-black mb-1.5">
+                    Remitente
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="sm:border-r sm:border-zinc-300 sm:pr-2.5">
+                      <div className="flex items-center justify-between gap-1 mb-0.5">
+                        <span className="text-[10.5px] font-extrabold text-black">{labelData.mvdOrigin.name}</span>
+                        {labelData.branch === "Montevideo" && (
+                          <span className="text-[7.5px] font-extrabold uppercase tracking-wider border border-black px-1 py-0.25 leading-none">
+                            Origen
+                          </span>
+                        )}
+                      </div>
+                      {labelData.mvdOrigin.address && (
+                        <div className="text-[9.5px] leading-snug text-zinc-900">{labelData.mvdOrigin.address}</div>
+                      )}
+                      {labelData.mvdOrigin.contact && (
+                        <div className="text-[9.5px] leading-snug text-zinc-900">Tel: {labelData.mvdOrigin.contact}</div>
+                      )}
+                    </div>
+                    <div className="border-t border-zinc-200 pt-2 sm:border-t-0 sm:pt-0">
+                      <div className="flex items-center justify-between gap-1 mb-0.5">
+                        <span className="text-[10.5px] font-extrabold text-black">{labelData.pinOrigin.name}</span>
+                        {labelData.branch === "Pinamar" && (
+                          <span className="text-[7.5px] font-extrabold uppercase tracking-wider border border-black px-1 py-0.25 leading-none">
+                            Origen
+                          </span>
+                        )}
+                      </div>
+                      {labelData.pinOrigin.address && (
+                        <div className="text-[9.5px] leading-snug text-zinc-900">{labelData.pinOrigin.address}</div>
+                      )}
+                      {labelData.pinOrigin.contact && (
+                        <div className="text-[9.5px] leading-snug text-zinc-900">Tel: {labelData.pinOrigin.contact}</div>
                       )}
                     </div>
                   </div>
+                </div>
 
-                  {/* SPECIAL COMMENTS */}
-                  {selectedShipping.comments && (
-                    <div className="space-y-1">
-                      <span className={`text-[9px] font-extrabold uppercase tracking-wider ${
-                        labelTheme === "azul-oro" ? "text-amber-500" : "text-zinc-600 underline"
-                      }`}>
-                        NOTAS / COMENTARIOS:
-                      </span>
-                      <div className={`p-2.5 rounded-lg text-[10px] leading-relaxed italic ${
-                        labelTheme === "azul-oro" ? "bg-zinc-900/60 border border-zinc-850" : "bg-zinc-100 border border-black"
-                      }`}>
-                        {selectedShipping.comments}
-                      </div>
+                {/* C. DESTINATARIO - ENTREGA (PRIMARY VISUAL FOCUS) */}
+                <div className="border-2 border-black p-3 bg-white">
+                  <div className="border-b border-black pb-1 mb-2">
+                    <span className="text-[9.5px] font-extrabold uppercase tracking-widest text-black">
+                      Destinatario — Entrega
+                    </span>
+                  </div>
+                  <div className="text-[17px] font-extrabold leading-tight text-black mb-1.5 break-words">
+                    {labelData.customerName}
+                  </div>
+                  <div className="text-[14px] font-extrabold leading-snug text-black mb-2 break-words">
+                    {labelData.address.fullFormatted}
+                  </div>
+                  {(labelData.address.doorNumber || labelData.address.apartment) && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 border-y border-zinc-300 py-1.5 mb-2 text-[10.5px]">
+                      {labelData.address.streetLine && (
+                        <div>
+                          <span className="text-[8.5px] font-bold uppercase tracking-wider text-zinc-700 mr-1">Dirección:</span>
+                          <span className="font-extrabold text-black">{labelData.address.streetLine}</span>
+                        </div>
+                      )}
+                      {labelData.address.doorNumber && (
+                        <div>
+                          <span className="text-[8.5px] font-bold uppercase tracking-wider text-zinc-700 mr-1">N° Puerta:</span>
+                          <span className="font-extrabold text-black">{labelData.address.doorNumber}</span>
+                        </div>
+                      )}
+                      {labelData.address.apartment && (
+                        <div>
+                          <span className="text-[8.5px] font-bold uppercase tracking-wider text-zinc-700 mr-1">Apto:</span>
+                          <span className="font-extrabold text-black">{labelData.address.apartment}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {(labelData.customerPhone || labelData.deliveryHours) && (
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+                      {labelData.customerPhone && (
+                        <div className="text-[12px] font-extrabold text-black">
+                          Tel: {labelData.customerPhone}
+                        </div>
+                      )}
+                      {labelData.deliveryHours && (
+                        <div className="text-[10.5px] font-semibold text-zinc-900">
+                          Horario: {labelData.deliveryHours}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
 
-                {/* BOTTOM METADATA BARCODE DUMMY */}
-                <div className="border-t border-dashed border-zinc-800/60 pt-4 flex items-center justify-between text-[10px]">
-                  <div>
-                    <span className="block opacity-75 font-mono">PEDIDO: {selectedShipping.orderNumber}</span>
-                    <span className="block opacity-75 font-mono">FECHA: {selectedShipping.createdAt.substring(0, 10).split("-").reverse().join("/")}</span>
-                    <span className="block opacity-75 font-mono">ORIGEN: {selectedShipping.branch}</span>
-                  </div>
-                  
-                  <div className="text-right flex flex-col items-end">
-                    {/* BARCODE DUMMY */}
-                    <div className={`font-mono text-sm tracking-wider font-bold h-6 overflow-hidden ${
-                      labelTheme === "azul-oro" ? "text-zinc-500" : "text-black"
-                    }`}>
-                      ||| || | |||| || || | ||
+                {/* D. NOTAS / COMENTARIOS */}
+                {labelData.notes.hasAny && (
+                  <div className="border-t border-zinc-300 pt-2.5">
+                    <div className="text-[9px] font-extrabold uppercase tracking-widest text-black mb-1.5">
+                      Notas / Comentarios
                     </div>
-                    <span className="text-[8px] font-mono opacity-50 block uppercase">
-                      {selectedShipping.id.substring(0, 8)}
-                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1 text-[10px] leading-snug">
+                      {labelData.notes.salesChannel && (
+                        <div>
+                          <span className="text-[8.5px] font-extrabold uppercase tracking-wide text-zinc-700 mr-1">Canal de venta:</span>
+                          <span className="font-medium text-black">{labelData.notes.salesChannel}</span>
+                        </div>
+                      )}
+                      {labelData.notes.paymentMethod && (
+                        <div>
+                          <span className="text-[8.5px] font-extrabold uppercase tracking-wide text-zinc-700 mr-1">Método de pago:</span>
+                          <span className="font-medium text-black">{labelData.notes.paymentMethod}</span>
+                        </div>
+                      )}
+                      {labelData.notes.agencyOrMode && (
+                        <div className="sm:col-span-2">
+                          <span className="text-[8.5px] font-extrabold uppercase tracking-wide text-zinc-700 mr-1">Agencia / Envío:</span>
+                          <span className="font-medium text-black">{labelData.notes.agencyOrMode}</span>
+                        </div>
+                      )}
+                      {labelData.notes.deliveryAddressNote && (
+                        <div className="sm:col-span-2">
+                          <span className="text-[8.5px] font-extrabold uppercase tracking-wide text-zinc-700 mr-1">Dirección de entrega:</span>
+                          <span className="font-medium text-black">{labelData.notes.deliveryAddressNote}</span>
+                        </div>
+                      )}
+                      {labelData.notes.neighborhoodAndCity && (
+                        <div className="sm:col-span-2">
+                          <span className="text-[8.5px] font-extrabold uppercase tracking-wide text-zinc-700 mr-1">Barrio y localidad:</span>
+                          <span className="font-medium text-black">{labelData.notes.neighborhoodAndCity}</span>
+                        </div>
+                      )}
+                      {labelData.notes.additionalInfo && (
+                        <div className="sm:col-span-2">
+                          <span className="text-[8.5px] font-extrabold uppercase tracking-wide text-zinc-700 mr-1">Información adicional:</span>
+                          <span className="font-medium text-black">{labelData.notes.additionalInfo}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* E. INFORMACIÓN DEL PEDIDO */}
+                <div className="border-t-[1.5px] border-black pt-2.5 flex items-end justify-between gap-3">
+                  <div className="space-y-0.5 text-[10px] leading-snug text-black">
+                    <div>
+                      <strong className="font-extrabold">Pedido:</strong> {labelData.orderNumber}
+                    </div>
+                    {labelData.formattedDate && (
+                      <div>
+                        <strong className="font-extrabold">Fecha:</strong> {labelData.formattedDate}
+                      </div>
+                    )}
+                    <div>
+                      <strong className="font-extrabold">Origen:</strong> {labelData.branch}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col items-end w-[135px] shrink-0">
+                    <div
+                      className="w-full bg-white"
+                      dangerouslySetInnerHTML={{ __html: labelBarcodeSvg }}
+                    />
+                    <div className="w-full text-center text-[8.5px] font-bold tracking-[0.14em] text-black mt-0.5">
+                      {labelData.barcodeValue}
+                      {labelData.shortId && labelData.shortId !== labelData.barcodeValue ? ` · ${labelData.shortId}` : ""}
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Split Print/Download Buttons */}
-              <div className="grid grid-cols-2 gap-2">
+              {/* Split Print/Download/Preview Buttons */}
+              <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
-                  onClick={handlePrintLabel}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs py-2.5 px-3 rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-[0_0_15px_rgba(79,70,229,0.1)]"
+                  onClick={() => handlePrintLabel()}
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs py-2.5 px-3 rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                   title="Enviar directamente a la impresora"
                 >
                   <Printer className="h-4 w-4 shrink-0" />
@@ -1465,12 +1033,21 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handleDownloadPDF}
-                  className="bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs py-2.5 px-3 rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-[0_0_15px_rgba(2,132,199,0.1)]"
+                  onClick={() => handleDownloadPDF()}
+                  className="bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs py-2.5 px-3 rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
                   title="Generar y descargar archivo PDF"
                 >
                   <Download className="h-4 w-4 shrink-0" />
-                  <span>Descargar PDF</span>
+                  <span>PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPrintPreviewModal(true)}
+                  className="bg-zinc-800 hover:bg-zinc-700 text-zinc-100 font-bold text-xs py-2.5 px-3 rounded-xl border border-zinc-700 transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  title="Ver vista previa exacta de impresión"
+                >
+                  <Eye className="h-4 w-4 shrink-0" />
+                  <span>Vista Hoja</span>
                 </button>
               </div>
 
@@ -1627,9 +1204,9 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                           type="button"
                           onClick={() => {
                             setSelectedShipping(ship);
-                            setTimeout(handlePrintLabel, 100);
+                            handlePrintLabel(ship);
                           }}
-                          className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-indigo-400 transition-colors"
+                          className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-indigo-400 transition-colors cursor-pointer"
                           title="Imprimir Etiqueta"
                         >
                           <Printer className="h-3.5 w-3.5" />
@@ -1854,6 +1431,65 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                   </div>
                 ))
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* PRINT SHEET PREVIEW MODAL */}
+      {showPrintPreviewModal && selectedShipping && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 w-full max-w-4xl max-h-[92vh] flex flex-col gap-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-900 pb-3 shrink-0">
+              <div>
+                <h3 className="font-bold text-zinc-100 text-sm">
+                  Vista previa de impresión · Pedido {selectedShipping.orderNumber}
+                </h3>
+                <p className="text-[11px] text-zinc-400">
+                  Formato seleccionado: {printFormat === "compacto" ? "Termo/Ticket (80mm)" : printFormat === "ticket-a4" ? "Ticket en A4" : printFormat === "media-hoja" ? "Media Hoja A4 (A5)" : "Página Completa A4"}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handlePrintLabel()}
+                  className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Printer className="h-3.5 w-3.5" />
+                  <span>Imprimir</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadPDF()}
+                  className="bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs px-3.5 py-2 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Descargar PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPrintPreviewModal(false)}
+                  className="text-zinc-400 hover:text-zinc-200 p-1.5 rounded-lg hover:bg-zinc-900 cursor-pointer"
+                  aria-label="Cerrar vista previa"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 bg-zinc-200 rounded-xl overflow-auto p-4 flex justify-center">
+              <iframe
+                title={`Vista previa etiqueta ${selectedShipping.orderNumber}`}
+                srcDoc={buildPrintableLabelHtml({
+                  shipping: selectedShipping,
+                  mvdOrigin,
+                  pinOrigin,
+                  printFormat,
+                  logoUrl: printLogoAbsoluteUrl,
+                  mode: "preview"
+                })}
+                className="w-full min-h-[560px] bg-white border border-zinc-300 shadow-md rounded"
+              />
             </div>
           </div>
         </div>
