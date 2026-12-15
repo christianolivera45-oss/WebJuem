@@ -1,5 +1,16 @@
 [
   {
+    "productId": 91,
+    "codigo": "J073",
+    "productName": "Set De Bloques Para Armar en Caja Construcción Juguete 130pcs",
+    "fieldName": "created",
+    "oldValue": "",
+    "newValue": "{\"codigo\":\"J073\",\"precioCompra\":250,\"precioVentaML\":499,\"precioWeb\":412,\"stock\":2}",
+    "operation": "POST /api/store",
+    "actor": "admin",
+    "createdAt": "2026-12-15T00:23:33.552Z"
+  },
+  {
     "productId": 124,
     "codigo": "TESTROT99",
     "productName": "Producto Test Rotación",
