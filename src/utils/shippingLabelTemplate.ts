@@ -19,6 +19,13 @@ export interface ParsedShippingNotes {
   hasAny: boolean;
 }
 
+export interface NormalizedShippingItem {
+  sku: string;
+  productName: string;
+  variantLabel: string;
+  quantity: number;
+}
+
 export interface NormalizedShippingLabelData {
   orderNumber: string;
   formattedDate: string;
@@ -29,6 +36,8 @@ export interface NormalizedShippingLabelData {
   deliveryHours: string;
   address: ParsedDeliveryAddress;
   notes: ParsedShippingNotes;
+  items: NormalizedShippingItem[];
+  totalUnits: number;
   barcodeValue: string;
   mvdOrigin: ShippingOrigin;
   pinOrigin: ShippingOrigin;
@@ -284,6 +293,29 @@ export function normalizeShippingLabelData(
   const address = parseDeliveryAddress(shipping.deliveryAddress);
   const notes = parseShippingComments(shipping.comments, shipping.deliveryAddress);
 
+  // Normalize products attached to the shipping (from sale or manual edit)
+  const rawItems = Array.isArray(shipping.items) ? shipping.items : [];
+  const items: NormalizedShippingItem[] = rawItems
+    .map(it => {
+      const sizeClean = cleanText(it?.sizeSelected);
+      const colorClean = cleanText(it?.colorSelected);
+      const variantParts: string[] = [];
+      if (sizeClean && !["unico", "único", "estandar", "estándar", "-"].includes(sizeClean.toLowerCase())) {
+        variantParts.push(sizeClean);
+      }
+      if (colorClean && !["general", "unico", "único", "generico", "genérico", "estandar", "estándar", "-"].includes(colorClean.toLowerCase())) {
+        variantParts.push(colorClean);
+      }
+      return {
+        sku: cleanText(it?.sku) || "-",
+        productName: cleanText(it?.productName),
+        variantLabel: variantParts.join(" / "),
+        quantity: Math.max(1, Math.floor(Number(it?.quantity) || 1))
+      };
+    })
+    .filter(it => it.productName.length > 0);
+  const totalUnits = items.reduce((sum, it) => sum + it.quantity, 0);
+
   // Use clean alphanumeric barcode payload (Code 128B supports ASCII 32..126)
   const rawBarcode = orderNumber.replace(/[^\x20-\x7E]/g, "").trim() || shortId || "JUEM";
 
@@ -297,6 +329,8 @@ export function normalizeShippingLabelData(
     deliveryHours,
     address,
     notes,
+    items,
+    totalUnits,
     barcodeValue: rawBarcode,
     mvdOrigin,
     pinOrigin
@@ -383,8 +417,9 @@ export function buildPrintableLabelHtml(params: {
   );
 
   // Dimension & typography scale tailored cleanly per physical paper size
+  const compactHeightMm = data.items.length > 0 ? Math.min(220, 155 + data.items.length * 8) : 150;
   const pageCss = isCompact
-    ? `@page { size: 80mm 150mm; margin: 2.5mm; }`
+    ? `@page { size: 80mm ${compactHeightMm}mm; margin: 2.5mm; }`
     : isTicketA4
     ? `@page { size: A4 portrait; margin: 8mm; }`
     : isMediaHoja
@@ -773,6 +808,103 @@ export function buildPrintableLabelHtml(params: {
       color: #000000;
     }
 
+    /* F. TEAR-OFF CUT LINE & PRODUCT SLIP */
+    .cut-tear-divider {
+      position: relative;
+      margin-top: ${isNarrow ? "1.6mm" : "2.2mm"};
+      padding-top: ${isNarrow ? "2mm" : "2.6mm"};
+      border-top: 1.5px dashed #000000;
+      text-align: center;
+    }
+    .cut-tear-badge {
+      display: inline-block;
+      position: relative;
+      top: ${isNarrow ? "-4.2mm" : "-4.8mm"};
+      background: #ffffff;
+      padding: 0 2mm;
+      font-size: ${isCompact ? "7.2px" : "8px"};
+      font-weight: 800;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #000000;
+    }
+    .items-slip {
+      margin-top: ${isNarrow ? "-2.6mm" : "-3mm"};
+      page-break-inside: avoid;
+      break-inside: avoid;
+    }
+    .items-slip-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 2mm;
+      margin-bottom: 1.2mm;
+    }
+    .items-slip-title {
+      font-size: ${scale.sectionLabelSize};
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #000000;
+    }
+    .items-slip-count {
+      font-size: ${isCompact ? "8px" : "9px"};
+      font-weight: 800;
+      color: #000000;
+    }
+    .items-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: ${isCompact ? "8.2px" : isTicketA4 ? "9px" : isMediaHoja ? "9.5px" : "10.5px"};
+      line-height: 1.25;
+      color: #000000;
+    }
+    .items-table th {
+      text-align: left;
+      font-size: ${isCompact ? "7.2px" : "8px"};
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      border-bottom: 1px solid #000000;
+      padding: 0 1.2mm 0.8mm 0;
+      color: #111111;
+    }
+    .items-table th.qty-col,
+    .items-table td.qty-col {
+      text-align: right;
+      padding-right: 0;
+      white-space: nowrap;
+      width: 1%;
+    }
+    .items-table td {
+      padding: 1mm 1.2mm 1mm 0;
+      border-bottom: 1px solid #e4e4e7;
+      vertical-align: top;
+      word-break: break-word;
+    }
+    .items-table tr:last-child td {
+      border-bottom: none;
+      padding-bottom: 0;
+    }
+    .item-sku {
+      font-family: 'Courier New', Courier, monospace;
+      font-weight: 800;
+      white-space: nowrap;
+      width: 1%;
+    }
+    .item-name {
+      font-weight: 600;
+      color: #000000;
+    }
+    .item-variant {
+      font-size: ${isCompact ? "7.4px" : "8.2px"};
+      color: #333333;
+      font-weight: 500;
+    }
+    .item-qty {
+      font-weight: 800;
+    }
+
     @media print {
       @page { margin: ${isCompact ? "2.5mm" : isTicketA4 ? "8mm" : isMediaHoja ? "6mm" : "12mm"}; }
       body { background: #ffffff !important; }
@@ -897,6 +1029,44 @@ export function buildPrintableLabelHtml(params: {
           <div class="barcode-caption">${escapeHtml(data.barcodeValue)}${data.shortId && data.shortId !== data.barcodeValue ? ` · ${escapeHtml(data.shortId)}` : ""}</div>
         </div>
       </footer>
+
+      ${
+        data.items.length > 0
+          ? `<!-- F. TALÓN DE PRODUCTOS CON LÍNEA DE CORTE -->
+      <div class="cut-tear-divider" aria-hidden="true">
+        <span class="cut-tear-badge">✂ CORTAR · TALÓN DE ARMADO</span>
+      </div>
+      <section class="items-slip">
+        <div class="items-slip-header">
+          <span class="items-slip-title">Productos del Pedido</span>
+          <span class="items-slip-count">${data.totalUnits} ${data.totalUnits === 1 ? "unidad" : "unidades"}</span>
+        </div>
+        <table class="items-table">
+          <thead>
+            <tr>
+              <th>SKU</th>
+              <th>Producto</th>
+              <th class="qty-col">Cant.</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${data.items
+              .map(
+                item => `<tr>
+                  <td class="item-sku">${escapeHtml(item.sku)}</td>
+                  <td class="item-name">
+                    ${escapeHtml(item.productName)}
+                    ${item.variantLabel ? `<div class="item-variant">${escapeHtml(item.variantLabel)}</div>` : ""}
+                  </td>
+                  <td class="qty-col item-qty">x${item.quantity}</td>
+                </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </section>`
+          : ""
+      }
     </div>
   `;
 
@@ -924,7 +1094,7 @@ export function buildPrintableLabelHtml(params: {
             var orientation = "portrait";
             var marginValue = 6;
             if ("${printFormat}" === "compacto") {
-              format = [80, 150];
+              format = [80, ${compactHeightMm}];
               marginValue = 2;
             } else if ("${printFormat}" === "ticket-a4") {
               format = "a4";

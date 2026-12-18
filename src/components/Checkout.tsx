@@ -1717,24 +1717,40 @@ export default function Checkout({
         let basePrice = item.product.price;
         const p = item.product;
         let matchedVariantId: string | undefined = undefined;
-        if (p.variants && p.variants.length > 0 && item.selectedSize) {
-          const exactMatch = item.selectedColor 
-            ? p.variants.find((v: any) => v.size === item.selectedSize && v.color === item.selectedColor)
-            : null;
-          const sizeMatch = p.variants.find((v: any) => v.size === item.selectedSize);
-          const match = exactMatch || sizeMatch;
+        let matchedVariantSku: string | undefined = undefined;
+        if (p.variants && p.variants.length > 0) {
+          const norm = (val?: string) => (val || "").trim().toLowerCase();
+          const s = norm(item.selectedSize);
+          const c = norm(item.selectedColor);
+          let match =
+            s && c
+              ? p.variants.find((v: any) => norm(v.size) === s && norm(v.color) === c)
+              : undefined;
+          if (!match && c && !s) {
+            match = p.variants.find((v: any) => norm(v.color) === c);
+          }
+          if (!match && s && !c) {
+            match = p.variants.find((v: any) => norm(v.size) === s);
+          }
+          if (!match && c) {
+            match = p.variants.find((v: any) => norm(v.color) === c);
+          }
+          if (!match && s) {
+            match = p.variants.find((v: any) => norm(v.size) === s);
+          }
           if (match) {
             if (match.price !== undefined) {
               basePrice = match.price;
             }
             matchedVariantId = match.id;
+            matchedVariantSku = match.sku || undefined;
           }
         }
         return {
           productId: item.product.id,
           variantId: matchedVariantId,
           productName: item.product.name,
-          sku: item.product.variants?.[0]?.sku || undefined,
+          sku: matchedVariantSku || p.codigo || undefined,
           sizeSelected: item.selectedSize || undefined,
           colorSelected: item.selectedColor || undefined,
           unitPrice: basePrice,
@@ -1879,12 +1895,26 @@ export default function Checkout({
           
           const p = item.product;
           let activeSku = p.codigo || "";
-          if (p.variants && p.variants.length > 0 && item.selectedSize) {
-            const exactMatch = item.selectedColor 
-              ? p.variants.find(v => v.size === item.selectedSize && v.color === item.selectedColor)
-              : null;
-            const sizeMatch = p.variants.find(v => v.size === item.selectedSize);
-            const match = exactMatch || sizeMatch;
+          if (p.variants && p.variants.length > 0) {
+            const norm = (val?: string) => (val || "").trim().toLowerCase();
+            const s = norm(item.selectedSize);
+            const c = norm(item.selectedColor);
+            let match =
+              s && c
+                ? p.variants.find(v => norm(v.size) === s && norm(v.color) === c)
+                : undefined;
+            if (!match && c && !s) {
+              match = p.variants.find(v => norm(v.color) === c);
+            }
+            if (!match && s && !c) {
+              match = p.variants.find(v => norm(v.size) === s);
+            }
+            if (!match && c) {
+              match = p.variants.find(v => norm(v.color) === c);
+            }
+            if (!match && s) {
+              match = p.variants.find(v => norm(v.size) === s);
+            }
             if (match && match.sku) {
               activeSku = match.sku;
             }

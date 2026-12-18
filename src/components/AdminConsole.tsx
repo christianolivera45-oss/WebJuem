@@ -1444,7 +1444,7 @@ export default function AdminConsole({ ctx }: AdminConsoleProps) {
           <main id="admin-main-scroll" className="flex-1 flex flex-col p-6 gap-6 bg-gradient-to-b from-[#060A12] via-[#070D1B] to-[#0A1122] text-slate-100 overflow-y-auto z-10 custom-scrollbar">
             
             {/* Header control summary */}
-            {adminSection !== "stock" && adminSection !== "dashboard" && adminSection !== "sales" && adminSection !== "traceability" && (
+            {adminSection !== "stock" && adminSection !== "dashboard" && adminSection !== "sales" && adminSection !== "traceability" && adminSection !== "shippings" && (
               <div className="flex flex-col md:flex-row justify-between items-start md:items-end gap-3 shrink-0 p-5 md:p-6 bg-[#0B1120]/85 backdrop-blur-xl rounded-3xl border border-[#D4AF37]/25 shadow-[0_8px_32px_rgba(0,0,0,0.4)]">
                 <div>
                   <h2 className="text-xl md:text-2xl font-black font-sans text-white tracking-tight flex items-center gap-2">

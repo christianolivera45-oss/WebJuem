@@ -381,6 +381,16 @@ export interface Bill {
   updatedAt?: string;
 }
 
+export interface ShippingItem {
+  productId?: string;
+  variantId?: string;
+  sku?: string;
+  productName: string;
+  quantity: number;
+  sizeSelected?: string;
+  colorSelected?: string;
+}
+
 export interface Shipping {
   id: string;
   orderNumber: string;
@@ -395,6 +405,7 @@ export interface Shipping {
   createdAt: string;
   updatedAt?: string;
   orderId?: string | null;
+  items?: ShippingItem[];
 }
 
 export interface ShippingOrigin {

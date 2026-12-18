@@ -271,12 +271,26 @@ export default function CartDrawer({
                               {(() => {
                                 const p = item.product;
                                 let activeSku = p.codigo || "";
-                                if (p.variants && p.variants.length > 0 && item.selectedSize) {
-                                  const exactMatch = item.selectedColor 
-                                    ? p.variants.find(v => v.size === item.selectedSize && v.color === item.selectedColor)
-                                    : null;
-                                  const sizeMatch = p.variants.find(v => v.size === item.selectedSize);
-                                  const match = exactMatch || sizeMatch;
+                                if (p.variants && p.variants.length > 0) {
+                                  const norm = (val?: string) => (val || "").trim().toLowerCase();
+                                  const s = norm(item.selectedSize);
+                                  const c = norm(item.selectedColor);
+                                  let match =
+                                    s && c
+                                      ? p.variants.find((v) => norm(v.size) === s && norm(v.color) === c)
+                                      : undefined;
+                                  if (!match && c && !s) {
+                                    match = p.variants.find((v) => norm(v.color) === c);
+                                  }
+                                  if (!match && s && !c) {
+                                    match = p.variants.find((v) => norm(v.size) === s);
+                                  }
+                                  if (!match && c) {
+                                    match = p.variants.find((v) => norm(v.color) === c);
+                                  }
+                                  if (!match && s) {
+                                    match = p.variants.find((v) => norm(v.size) === s);
+                                  }
                                   if (match && match.sku) {
                                     activeSku = match.sku;
                                   }

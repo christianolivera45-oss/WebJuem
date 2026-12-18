@@ -1709,10 +1709,17 @@ export default function App() {
                               setTimeout(() => {
                                 document.getElementById("header-search-input")?.focus();
                               }, 100);
-                            } else if (!tempSearchQuery) {
+                            } else if (!tempSearchQuery.trim()) {
                               setIsHeaderSearchOpen(false);
                               setShowSuggestions(false);
                               setSearchQuery("");
+                            } else {
+                              setSearchQuery(tempSearchQuery);
+                              setSelectedCategory("todos");
+                              setSelectedSubcategory("all");
+                              setSelectedProduct(null);
+                              setShowSuggestions(false);
+                              setIsHeaderSearchOpen(false);
                             }
                           }}
                           className="p-2 flex items-center justify-center text-[#E6BF76] hover:text-[#F4EAD7] cursor-pointer shrink-0"
@@ -1726,7 +1733,7 @@ export default function App() {
                             <input
                               id="header-search-input"
                               type="text"
-                              placeholder="Buscar..."
+                              placeholder="Buscar producto o código..."
                               value={tempSearchQuery}
                               onChange={(e) => {
                                 setTempSearchQuery(e.target.value);
@@ -1737,6 +1744,7 @@ export default function App() {
                                   setSearchQuery(tempSearchQuery);
                                   setSelectedCategory("todos");
                                   setSelectedSubcategory("all");
+                                  setSelectedProduct(null);
                                   setShowSuggestions(false);
                                   setIsHeaderSearchOpen(false);
                                 }
@@ -1770,6 +1778,7 @@ export default function App() {
                               setSelectedCategory(catId);
                               setSelectedSubcategory(subId);
                               setSearchQuery("");
+                              setSelectedProduct(null);
                               setShowSuggestions(false);
                               setIsHeaderSearchOpen(false);
                             }}
@@ -1782,6 +1791,7 @@ export default function App() {
                               setSearchQuery(tempSearchQuery);
                               setSelectedCategory("todos");
                               setSelectedSubcategory("all");
+                              setSelectedProduct(null);
                               setShowSuggestions(false);
                               setIsHeaderSearchOpen(false);
                             }}

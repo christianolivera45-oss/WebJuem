@@ -356,7 +356,7 @@ export const calculateRelevance = (
     
     const matchedNameWords = normalizedName.split(" ").some(word => {
       const cleanWord = word.endsWith("s") && word.length > 3 ? word.slice(0, -1) : word;
-      return cleanWord.includes(cleanToken) || cleanToken.includes(cleanWord);
+      return cleanWord.includes(cleanToken) || (cleanWord.length >= 3 ? cleanToken.includes(cleanWord) : cleanWord === cleanToken);
     });
 
     if (matchedNameWords) {
@@ -392,7 +392,60 @@ export const calculateRelevance = (
     }
   });
 
-  // 5. Colors and Sizes matches (as tags)
+  // 5. Product code, GTIN, and variant SKUs
+  const codeCandidates = Array.from(
+    new Set(
+      [
+        product.codigo,
+        product.gtin,
+        ...(product.variants || []).map(v => v.sku)
+      ]
+        .filter((val): val is string => typeof val === "string" && val.trim().length > 0)
+        .map(val => normalizeText(val))
+        .filter(Boolean)
+    )
+  );
+
+  let bestCodeScore = 0;
+  for (const normCode of codeCandidates) {
+    const collapsedCode = normCode.replace(/\s+/g, "");
+    if (normCode === normalizedQuery || (collapsedQuery.length > 0 && collapsedCode === collapsedQuery)) {
+      bestCodeScore = Math.max(bestCodeScore, 650);
+    } else if (
+      normCode.startsWith(normalizedQuery) ||
+      (collapsedQuery.length >= 2 && collapsedCode.startsWith(collapsedQuery))
+    ) {
+      bestCodeScore = Math.max(bestCodeScore, 320);
+    } else if (
+      normCode.includes(normalizedQuery) ||
+      (collapsedQuery.length >= 3 && collapsedCode.includes(collapsedQuery))
+    ) {
+      bestCodeScore = Math.max(bestCodeScore, 180);
+    }
+  }
+  score += bestCodeScore;
+
+  queryTokens.forEach(token => {
+    if (codeCandidates.length === 0) return;
+    const hasExactCodeToken = codeCandidates.some(
+      c => c === token || c.replace(/\s+/g, "") === token
+    );
+    if (hasExactCodeToken) {
+      score += 100;
+      return;
+    }
+    if (token.length >= 2) {
+      const hasPartialCodeToken = codeCandidates.some(c => {
+        const collapsed = c.replace(/\s+/g, "");
+        return c.startsWith(token) || collapsed.startsWith(token) || (token.length >= 3 && collapsed.includes(token));
+      });
+      if (hasPartialCodeToken) {
+        score += 60;
+      }
+    }
+  });
+
+  // 6. Colors and Sizes matches (as tags)
   queryTokens.forEach(token => {
     if (colorsStr.includes(token)) score += 15;
     if (sizesStr.includes(token)) score += 15;

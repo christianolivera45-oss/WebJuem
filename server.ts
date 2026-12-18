@@ -2591,7 +2591,7 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
         .catch((itemErr) => { console.warn("Order items table read failed:", itemErr); return null; }),
       pool.query("SELECT id, provider_name, provider_rut, document_type, document_number, date, currency, subtotal, iva_amount, total, payment_method, deposito_origen, notes, items, created_at, updated_at FROM public.bills ORDER BY date DESC, created_at DESC;")
         .catch((billErr) => { console.warn("Bills database table read failed (possibly not created yet):", billErr); return null; }),
-      pool.query("SELECT id, order_number, customer_name, customer_phone, delivery_hours, delivery_address, comments, branch, shipping_cost, status, created_at, updated_at, order_id FROM public.shippings ORDER BY created_at DESC;")
+      pool.query("SELECT id, order_number, customer_name, customer_phone, delivery_hours, delivery_address, comments, branch, shipping_cost, status, created_at, updated_at, order_id, items FROM public.shippings ORDER BY created_at DESC;")
         .catch((shipErr) => { console.warn("Shippings database table read failed:", shipErr); return null; }),
       pool.query("SELECT id, name, address, contact FROM public.shipping_origins;")
         .catch((origErr) => { console.warn("Shipping origins database table read failed:", origErr); return null; }),
@@ -2904,7 +2904,8 @@ async function getDbState(forceRefresh = false): Promise<ShopState> {
           status: row.status || "Pendiente",
           createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
           updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
-          orderId: row.order_id || null
+          orderId: row.order_id || null,
+          items: Array.isArray(row.items) ? row.items : (typeof row.items === "string" ? (() => { try { return JSON.parse(row.items); } catch { return []; } })() : [])
         }))
       : (currentStoreState.shippings || []);
 
@@ -3920,6 +3921,49 @@ async function initPostgresStore(): Promise<ShopState | null> {
       console.warn("Non-fatal cost_price historical backfill warning:", bfErr);
     }
 
+    // Backfill/repair order_items.sku when variant_id or size/color points to a specific variant SKU
+    try {
+      const skuRepairRes = await pool.query(`
+        UPDATE public.order_items oi
+        SET sku = matched.variant_sku,
+            variant_id = COALESCE(NULLIF(TRIM(oi.variant_id), ''), matched.variant_id)
+        FROM (
+          SELECT DISTINCT ON (oi2.id)
+            oi2.id AS oi_id,
+            pv.id::text AS variant_id,
+            TRIM(pv.sku) AS variant_sku
+          FROM public.order_items oi2
+          JOIN public.product_variants pv
+            ON pv.product_id = oi2.product_id
+           AND pv.active IS NOT FALSE
+          WHERE TRIM(COALESCE(pv.sku, '')) <> ''
+            AND (
+              (NULLIF(TRIM(oi2.variant_id), '') IS NOT NULL AND pv.id::text = TRIM(oi2.variant_id))
+              OR (
+                NULLIF(TRIM(oi2.variant_id), '') IS NULL
+                AND (
+                  (NULLIF(TRIM(oi2.size_selected), '') IS NOT NULL AND NULLIF(TRIM(oi2.color_selected), '') IS NOT NULL
+                   AND LOWER(TRIM(COALESCE(pv.size_value, ''))) = LOWER(TRIM(oi2.size_selected))
+                   AND LOWER(TRIM(COALESCE(pv.color_name, ''))) = LOWER(TRIM(oi2.color_selected)))
+                  OR (NULLIF(TRIM(oi2.size_selected), '') IS NULL AND NULLIF(TRIM(oi2.color_selected), '') IS NOT NULL
+                   AND LOWER(TRIM(COALESCE(pv.color_name, ''))) = LOWER(TRIM(oi2.color_selected)))
+                  OR (NULLIF(TRIM(oi2.color_selected), '') IS NULL AND NULLIF(TRIM(oi2.size_selected), '') IS NOT NULL
+                   AND LOWER(TRIM(COALESCE(pv.size_value, ''))) = LOWER(TRIM(oi2.size_selected)))
+                )
+              )
+            )
+          ORDER BY oi2.id, CASE WHEN pv.id::text = TRIM(COALESCE(oi2.variant_id, '')) THEN 0 ELSE 1 END
+        ) matched
+        WHERE oi.id = matched.oi_id
+          AND COALESCE(TRIM(oi.sku), '') <> matched.variant_sku;
+      `);
+      if (skuRepairRes.rowCount && skuRepairRes.rowCount > 0) {
+        console.log(`✅ Repaired mismatched variant SKU on ${skuRepairRes.rowCount} order_items rows.`);
+      }
+    } catch (skuErr) {
+      console.warn("Non-fatal order_items variant SKU repair warning:", skuErr);
+    }
+
     await pool.query(`
       CREATE TABLE IF NOT EXISTS public.woocommerce_processed_orders (
         woocommerce_order_id VARCHAR(100) PRIMARY KEY,
@@ -3982,6 +4026,7 @@ async function initPostgresStore(): Promise<ShopState | null> {
       ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW();
       ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
       ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS order_id UUID NULL;
+      ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS items JSONB NOT NULL DEFAULT '[]'::jsonb;
     `);
 
     // Safely drop NOT NULL constraint on order_id and shipping_method if they were set in an older version of the table
@@ -11499,7 +11544,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       return res.status(403).json({ success: false, message: "Acceso denegado. Se requiere autenticación de administrador principal." });
     }
     try {
-      const { orderNumber, customerName, customerPhone, deliveryHours, deliveryAddress, comments, branch, shippingCost, status, orderId } = req.body;
+      const { orderNumber, customerName, customerPhone, deliveryHours, deliveryAddress, comments, branch, shippingCost, status, orderId, items } = req.body;
       
       if (!orderNumber || !customerName || !deliveryAddress || !branch) {
         return res.status(400).json({ success: false, message: "El número de pedido, cliente, dirección de entrega y sucursal de origen son obligatorios." });
@@ -11518,13 +11563,28 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const ordId = (orderId && typeof orderId === "string" && uuidRegex.test(orderId)) ? orderId : null;
 
+      const sanitizedItems = Array.isArray(items)
+        ? items
+            .map((it: any) => ({
+              productId: it?.productId ? sanitizeHtmlString(String(it.productId)).substring(0, 64) : undefined,
+              variantId: it?.variantId ? sanitizeHtmlString(String(it.variantId)).substring(0, 64) : undefined,
+              sku: it?.sku ? sanitizeHtmlString(String(it.sku)).substring(0, 100) : undefined,
+              productName: sanitizeHtmlString(String(it?.productName || "")).substring(0, 255),
+              quantity: Math.max(1, Math.floor(Number(it?.quantity) || 1)),
+              sizeSelected: it?.sizeSelected ? sanitizeHtmlString(String(it.sizeSelected)).substring(0, 50) : undefined,
+              colorSelected: it?.colorSelected ? sanitizeHtmlString(String(it.colorSelected)).substring(0, 50) : undefined
+            }))
+            .filter((it: any) => it.productName.length > 0)
+        : [];
+
       const pool = getDbPool();
       let generatedId = "";
 
       if (pool && !dbUnavailable) {
-        // Repair order_id and shipping_method column constraints dynamically
+        // Repair order_id, items and shipping_method column constraints dynamically
         try {
           await pool.query("ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS order_id UUID NULL;");
+          await pool.query("ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS items JSONB NOT NULL DEFAULT '[]'::jsonb;");
           await pool.query("ALTER TABLE public.shippings ALTER COLUMN order_id DROP NOT NULL;");
           await pool.query("ALTER TABLE public.shippings ALTER COLUMN shipping_method DROP NOT NULL;");
         } catch (colErr) {
@@ -11532,9 +11592,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         }
 
         const insertRes = await pool.query(
-          `INSERT INTO public.shippings (order_number, customer_name, customer_phone, delivery_hours, delivery_address, comments, branch, shipping_cost, status, order_id, created_at, updated_at) 
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW()) RETURNING id;`,
-          [ordNum, custName, custPhone, delHours, delAddress, comms, brch, cost, stat, ordId]
+          `INSERT INTO public.shippings (order_number, customer_name, customer_phone, delivery_hours, delivery_address, comments, branch, shipping_cost, status, order_id, items, created_at, updated_at) 
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, NOW(), NOW()) RETURNING id;`,
+          [ordNum, custName, custPhone, delHours, delAddress, comms, brch, cost, stat, ordId, JSON.stringify(sanitizedItems)]
         );
         generatedId = insertRes.rows[0].id;
         
@@ -11556,7 +11616,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           shippingCost: cost,
           status: (stat === "Entregado" ? "Entregado" : stat === "Cancelado" ? "Cancelado" : "Pendiente") as "Pendiente" | "Entregado" | "Cancelado",
           createdAt: new Date().toISOString(),
-          orderId: ordId
+          orderId: ordId,
+          items: sanitizedItems
         };
         if (!currentStoreState.shippings) {
           currentStoreState.shippings = [];
@@ -11581,7 +11642,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           shippingCost: cost,
           status: stat,
           createdAt: new Date().toISOString(),
-          orderId: ordId
+          orderId: ordId,
+          items: sanitizedItems
         }
       });
     } catch (err: any) {
@@ -11598,7 +11660,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
     }
     try {
       const { id } = req.params;
-      const { orderNumber, customerName, customerPhone, deliveryHours, deliveryAddress, comments, branch, shippingCost, status, orderId } = req.body;
+      const { orderNumber, customerName, customerPhone, deliveryHours, deliveryAddress, comments, branch, shippingCost, status, orderId, items } = req.body;
 
       if (!orderNumber || !customerName || !deliveryAddress || !branch) {
         return res.status(400).json({ success: false, message: "El número de pedido, cliente, dirección de entrega y sucursal de origen son obligatorios." });
@@ -11617,11 +11679,26 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const ordId = (orderId && typeof orderId === "string" && uuidRegex.test(orderId)) ? orderId : null;
 
+      const sanitizedItems = Array.isArray(items)
+        ? items
+            .map((it: any) => ({
+              productId: it?.productId ? sanitizeHtmlString(String(it.productId)).substring(0, 64) : undefined,
+              variantId: it?.variantId ? sanitizeHtmlString(String(it.variantId)).substring(0, 64) : undefined,
+              sku: it?.sku ? sanitizeHtmlString(String(it.sku)).substring(0, 100) : undefined,
+              productName: sanitizeHtmlString(String(it?.productName || "")).substring(0, 255),
+              quantity: Math.max(1, Math.floor(Number(it?.quantity) || 1)),
+              sizeSelected: it?.sizeSelected ? sanitizeHtmlString(String(it.sizeSelected)).substring(0, 50) : undefined,
+              colorSelected: it?.colorSelected ? sanitizeHtmlString(String(it.colorSelected)).substring(0, 50) : undefined
+            }))
+            .filter((it: any) => it.productName.length > 0)
+        : [];
+
       const pool = getDbPool();
       if (pool && !dbUnavailable) {
-        // Repair order_id and shipping_method column constraints dynamically
+        // Repair order_id, items and shipping_method column constraints dynamically
         try {
           await pool.query("ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS order_id UUID NULL;");
+          await pool.query("ALTER TABLE public.shippings ADD COLUMN IF NOT EXISTS items JSONB NOT NULL DEFAULT '[]'::jsonb;");
           await pool.query("ALTER TABLE public.shippings ALTER COLUMN order_id DROP NOT NULL;");
           await pool.query("ALTER TABLE public.shippings ALTER COLUMN shipping_method DROP NOT NULL;");
         } catch (colErr) {
@@ -11630,9 +11707,9 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
         await pool.query(
           `UPDATE public.shippings 
-           SET order_number = $1, customer_name = $2, customer_phone = $3, delivery_hours = $4, delivery_address = $5, comments = $6, branch = $7, shipping_cost = $8, status = $9, order_id = $10, updated_at = NOW()
-           WHERE id = $11;`,
-          [ordNum, custName, custPhone, delHours, delAddress, comms, brch, cost, stat, ordId, id]
+           SET order_number = $1, customer_name = $2, customer_phone = $3, delivery_hours = $4, delivery_address = $5, comments = $6, branch = $7, shipping_cost = $8, status = $9, order_id = $10, items = $11::jsonb, updated_at = NOW()
+           WHERE id = $12;`,
+          [ordNum, custName, custPhone, delHours, delAddress, comms, brch, cost, stat, ordId, JSON.stringify(sanitizedItems), id]
         );
         
         // Refresh state (envíos no alteran catálogo público)
@@ -11655,7 +11732,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
               shippingCost: cost,
               status: (stat === "Entregado" ? "Entregado" : stat === "Cancelado" ? "Cancelado" : "Pendiente") as "Pendiente" | "Entregado" | "Cancelado",
               updatedAt: new Date().toISOString(),
-              orderId: ordId
+              orderId: ordId,
+              items: sanitizedItems
             };
             fs.writeFileSync(STORE_FILE, JSON.stringify(currentStoreState, null, 2), "utf-8");
           }
@@ -11856,30 +11934,48 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           return res.status(400).json({ success: false, message: `El producto con ID '${item.productId}' ya no está disponible en la tienda.` });
         }
 
-        // Determine correct base or variant price
+        // Determine correct base or variant price and resolve exact variant & SKU
         let correctUnitPrice = Number(dbProd.price);
         let activeVariantId = item.variantId;
+        const normOpt = (val: any) => String(val || "").trim().toLowerCase();
+        const itemVariants = Array.isArray(dbProd.variants) ? dbProd.variants : [];
+        let matchedVariant: any = activeVariantId
+          ? itemVariants.find((v: any) => String(v.id) === String(activeVariantId))
+          : undefined;
+        if (!matchedVariant && itemVariants.length > 0) {
+          const s = normOpt(item.sizeSelected);
+          const c = normOpt(item.colorSelected);
+          if (s && c) {
+            matchedVariant = itemVariants.find((v: any) => normOpt(v.size) === s && normOpt(v.color) === c);
+          }
+          if (!matchedVariant && c && !s) {
+            matchedVariant = itemVariants.find((v: any) => normOpt(v.color) === c);
+          }
+          if (!matchedVariant && s && !c) {
+            matchedVariant = itemVariants.find((v: any) => normOpt(v.size) === s);
+          }
+          if (!matchedVariant && c) {
+            matchedVariant = itemVariants.find((v: any) => normOpt(v.color) === c);
+          }
+          if (!matchedVariant && s) {
+            matchedVariant = itemVariants.find((v: any) => normOpt(v.size) === s);
+          }
+        }
+        if (matchedVariant && !activeVariantId) {
+          activeVariantId = matchedVariant.id;
+        }
 
         if (isAdmin && item.unitPrice !== undefined && !isNaN(Number(item.unitPrice))) {
           correctUnitPrice = Number(item.unitPrice);
-        } else {
-          if (dbProd.variants && dbProd.variants.length > 0 && item.sizeSelected) {
-            const exactMatch = item.colorSelected 
-              ? dbProd.variants.find((v: any) => v.size === item.sizeSelected && v.color === item.colorSelected)
-              : null;
-            const sizeMatch = dbProd.variants.find((v: any) => v.size === item.sizeSelected);
-            const match = exactMatch || sizeMatch;
-            
-            if (match) {
-              activeVariantId = match.id;
-              if (match.price !== undefined && Number(match.price) > 0) {
-                correctUnitPrice = Number(match.price);
-              } else if (match.priceDelta !== undefined && Number(match.priceDelta) !== 0) {
-                correctUnitPrice = Number(dbProd.price) + Number(match.priceDelta);
-              }
-            }
+        } else if (matchedVariant) {
+          if (matchedVariant.price !== undefined && Number(matchedVariant.price) > 0) {
+            correctUnitPrice = Number(matchedVariant.price);
+          } else if (matchedVariant.priceDelta !== undefined && Number(matchedVariant.priceDelta) !== 0) {
+            correctUnitPrice = Number(dbProd.price) + Number(matchedVariant.priceDelta);
           }
         }
+
+        const resolvedSku = String(matchedVariant?.sku || item.sku || (dbProd as any).codigo || "").trim() || null;
 
         const qty = Math.max(1, parseInt(item.quantity) || 1);
         const itemTot = Number((correctUnitPrice * qty).toFixed(2));
@@ -11907,7 +12003,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
           productId: dbProd.id,
           variantId: activeVariantId || null,
           productName: item.productName || dbProd.name,
-          sku: item.sku || null,
+          sku: resolvedSku,
           sizeSelected: item.sizeSelected || null,
           colorSelected: item.colorSelected || null,
           unitPrice: correctUnitPrice,
@@ -12280,6 +12376,34 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
       let correctUnitPrice = Number(item.unitPrice !== undefined ? item.unitPrice : dbProd.price);
       let activeVariantId = item.variantId;
+      const normOpt = (val: any) => String(val || "").trim().toLowerCase();
+      const itemVariants = Array.isArray(dbProd.variants) ? dbProd.variants : [];
+      let matchedVariant: any = activeVariantId
+        ? itemVariants.find((v: any) => String(v.id) === String(activeVariantId))
+        : undefined;
+      if (!matchedVariant && itemVariants.length > 0) {
+        const s = normOpt(item.sizeSelected);
+        const c = normOpt(item.colorSelected);
+        if (s && c) {
+          matchedVariant = itemVariants.find((v: any) => normOpt(v.size) === s && normOpt(v.color) === c);
+        }
+        if (!matchedVariant && c && !s) {
+          matchedVariant = itemVariants.find((v: any) => normOpt(v.color) === c);
+        }
+        if (!matchedVariant && s && !c) {
+          matchedVariant = itemVariants.find((v: any) => normOpt(v.size) === s);
+        }
+        if (!matchedVariant && c) {
+          matchedVariant = itemVariants.find((v: any) => normOpt(v.color) === c);
+        }
+        if (!matchedVariant && s) {
+          matchedVariant = itemVariants.find((v: any) => normOpt(v.size) === s);
+        }
+      }
+      if (matchedVariant && !activeVariantId) {
+        activeVariantId = matchedVariant.id;
+      }
+      const resolvedSku = String(matchedVariant?.sku || item.sku || (dbProd as any).codigo || "").trim() || null;
 
       const qty = Math.max(1, parseInt(item.quantity) || 1);
       const itemTot = Number((correctUnitPrice * qty).toFixed(2));
@@ -12293,7 +12417,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
 
       const prevOrderItem = (existingOrder?.items || []).find((oi: any) =>
         String(oi.productId) === String(item.productId) &&
-        (!item.variantId || String(oi.variantId) === String(item.variantId))
+        (!activeVariantId || String(oi.variantId) === String(activeVariantId))
       );
 
       let resolvedCostPrice: number | null = null;
@@ -12312,7 +12436,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
         productId: dbProd.id,
         variantId: activeVariantId || null,
         productName: item.productName || dbProd.name,
-        sku: item.sku || null,
+        sku: resolvedSku,
         sizeSelected: item.sizeSelected || null,
         colorSelected: item.colorSelected || null,
         unitPrice: correctUnitPrice,

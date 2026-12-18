@@ -120,7 +120,7 @@ export default function HeaderSearchSuggestions({
                           {p.name}
                         </span>
                         <span className="block text-[9px] text-zinc-400 truncate">
-                          {p.category} | {p.stock > 0 ? `${p.stock} dispo` : "Bajo demanda"}
+                          {p.codigo ? `${p.codigo} • ` : ""}{p.category} | {p.stock > 0 ? `${p.stock} dispo` : "Bajo demanda"}
                         </span>
                       </div>
                       <div className="text-right shrink-0 flex flex-col items-end">

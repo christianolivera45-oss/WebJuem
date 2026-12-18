@@ -1,5 +1,5 @@
-import React, { useState, useMemo } from "react";
-import { ShopState, Shipping, ShippingOrigin, Order } from "../types";
+import React, { useState, useMemo, useCallback } from "react";
+import { ShopState, Shipping, ShippingItem, ShippingOrigin, Order } from "../types";
 import { normalizeText } from "../utils/shopLogic.tsx";
 import {
   Truck,
@@ -67,9 +67,11 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
   const [shippingCost, setShippingCost] = useState<number>(0);
   const [status, setStatus] = useState<"Pendiente" | "Entregado" | "Cancelado">("Pendiente");
   const [orderId, setOrderId] = useState<string | null>(null);
+  const [shippingItems, setShippingItems] = useState<ShippingItem[]>([]);
 
   // Selection state for printing/viewing label
   const [selectedShipping, setSelectedShipping] = useState<Shipping | null>(null);
+  const [previewMode, setPreviewMode] = useState<"selected" | "form">("selected");
   const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
 
   // Label Print Format
@@ -81,6 +83,105 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
       setSelectedShipping(shippings[0]);
     }
   }, [shippings, selectedShipping]);
+
+  const findMatchingVariant = useCallback(
+    (
+      product: { variants?: Array<{ id?: string; sku?: string; size?: string; color?: string }> } | undefined,
+      variantId?: string,
+      sizeSelected?: string,
+      colorSelected?: string
+    ) => {
+      const variants = product?.variants;
+      if (!variants || variants.length === 0) return undefined;
+      if (variantId) {
+        const byId = variants.find((v) => String(v.id) === String(variantId));
+        if (byId) return byId;
+      }
+      const norm = (val?: string) => (val || "").trim().toLowerCase();
+      const s = norm(sizeSelected);
+      const c = norm(colorSelected);
+      if (s && c) {
+        const exact = variants.find((v) => norm(v.size) === s && norm(v.color) === c);
+        if (exact) return exact;
+      }
+      if (c && !s) {
+        const byColor = variants.find((v) => norm(v.color) === c);
+        if (byColor) return byColor;
+      }
+      if (s && !c) {
+        const bySize = variants.find((v) => norm(v.size) === s);
+        if (bySize) return bySize;
+      }
+      if (c) {
+        const byColorFallback = variants.find((v) => norm(v.color) === c);
+        if (byColorFallback) return byColorFallback;
+      }
+      if (s) {
+        const bySizeFallback = variants.find((v) => norm(v.size) === s);
+        if (bySizeFallback) return bySizeFallback;
+      }
+      return undefined;
+    },
+    []
+  );
+
+  // Resolve order items with accurate variant SKU lookup from store.products
+  const resolveOrderItemsForShipping = useCallback(
+    (order: Order | undefined | null): ShippingItem[] => {
+      if (!order || !Array.isArray(order.items)) return [];
+      const productsList = store.products || [];
+      return order.items
+        .map((item) => {
+          const matchedProd = item.productId
+            ? productsList.find((p) => String(p.id) === String(item.productId))
+            : productsList.find((p) => p.name.trim().toLowerCase() === (item.productName || "").trim().toLowerCase());
+          const matchedVar = findMatchingVariant(matchedProd, item.variantId, item.sizeSelected, item.colorSelected);
+          const resolvedSku = (matchedVar?.sku || item.sku || matchedProd?.codigo || "").trim();
+          return {
+            productId: item.productId ? String(item.productId) : matchedProd ? String(matchedProd.id) : undefined,
+            variantId: matchedVar?.id ? String(matchedVar.id) : item.variantId ? String(item.variantId) : undefined,
+            sku: resolvedSku || undefined,
+            productName: item.productName || matchedProd?.name || "Artículo",
+            quantity: Math.max(1, Math.floor(Number(item.quantity) || 1)),
+            sizeSelected: item.sizeSelected || undefined,
+            colorSelected: item.colorSelected || undefined
+          };
+        })
+        .filter((it) => it.productName.trim().length > 0);
+    },
+    [store.products, findMatchingVariant]
+  );
+
+  // Enrich any shipping record with items from its linked Order or reconcile mismatched variant SKUs
+  const enrichShippingWithOrderItems = useCallback(
+    (ship: Shipping): Shipping => {
+      const productsList = store.products || [];
+      if (Array.isArray(ship.items) && ship.items.length > 0) {
+        const normalized = ship.items.map((it) => {
+          const matchedProd = it.productId
+            ? productsList.find((p) => String(p.id) === String(it.productId))
+            : productsList.find((p) => p.name.trim().toLowerCase() === (it.productName || "").trim().toLowerCase());
+          const matchedVar = findMatchingVariant(matchedProd, it.variantId, it.sizeSelected, it.colorSelected);
+          const resolvedSku = (matchedVar?.sku || it.sku || matchedProd?.codigo || "").trim();
+          return {
+            ...it,
+            productId: it.productId || (matchedProd ? String(matchedProd.id) : undefined),
+            variantId: it.variantId || (matchedVar?.id ? String(matchedVar.id) : undefined),
+            sku: resolvedSku || it.sku
+          };
+        });
+        return { ...ship, items: normalized };
+      }
+      if (ship.orderId) {
+        const linkedOrder = (store.orders || []).find((o) => String(o.id) === String(ship.orderId));
+        if (linkedOrder) {
+          return { ...ship, items: resolveOrderItemsForShipping(linkedOrder) };
+        }
+      }
+      return ship;
+    },
+    [store.orders, store.products, findMatchingVariant, resolveOrderItemsForShipping]
+  );
 
   // Modals
   const [showOriginsModal, setShowOriginsModal] = useState(false);
@@ -115,20 +216,23 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
 
   // Handle Edit click
   const startEdit = (ship: Shipping) => {
-    setEditingId(ship.id);
-    setOrderNumber(ship.orderNumber);
-    setCustomerName(ship.customerName);
-    setCustomerPhone(ship.customerPhone || "");
-    setDeliveryHours(ship.deliveryHours || "");
-    setDeliveryAddress(ship.deliveryAddress);
-    setComments(ship.comments || "");
-    setBranch(ship.branch);
-    setShippingCost(ship.shippingCost);
-    setStatus(ship.status);
-    setOrderId(ship.orderId || null);
+    const enriched = enrichShippingWithOrderItems(ship);
+    setEditingId(enriched.id);
+    setOrderNumber(enriched.orderNumber);
+    setCustomerName(enriched.customerName);
+    setCustomerPhone(enriched.customerPhone || "");
+    setDeliveryHours(enriched.deliveryHours || "");
+    setDeliveryAddress(enriched.deliveryAddress);
+    setComments(enriched.comments || "");
+    setBranch(enriched.branch);
+    setShippingCost(enriched.shippingCost);
+    setStatus(enriched.status);
+    setOrderId(enriched.orderId || null);
+    setShippingItems(enriched.items || []);
     
-    // Auto select to view label
-    setSelectedShipping(ship);
+    // Auto select to view live edited label
+    setSelectedShipping(enriched);
+    setPreviewMode("form");
   };
 
   // Cancel edit
@@ -142,6 +246,8 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
     setShippingCost(0);
     setStatus("Pendiente");
     setOrderId(null);
+    setShippingItems([]);
+    setPreviewMode("selected");
     handleAutoGenerateCode();
   };
 
@@ -163,7 +269,8 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
       branch,
       shippingCost,
       status,
-      orderId
+      orderId,
+      items: shippingItems
     };
 
     try {
@@ -179,11 +286,14 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
         });
         const d = await response.json();
         if (response.ok && d.success) {
-          onUpdateShipping({
+          const updatedShip: Shipping = {
             ...payload,
             id: editingId,
             createdAt: shippings.find(s => s.id === editingId)?.createdAt || new Date().toISOString()
-          });
+          };
+          onUpdateShipping(updatedShip);
+          setSelectedShipping(updatedShip);
+          setPreviewMode("selected");
           setEditingId(null);
           // Clear form and auto gen
           setCustomerName("");
@@ -194,6 +304,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
           setShippingCost(0);
           setStatus("Pendiente");
           setOrderId(null);
+          setShippingItems([]);
           handleAutoGenerateCode();
         } else {
           alert(d.message || "Error al actualizar envío");
@@ -211,6 +322,8 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
         const d = await response.json();
         if (response.ok && d.success) {
           onAddShipping(d.shipping);
+          setSelectedShipping(d.shipping);
+          setPreviewMode("selected");
           // Clear form and auto gen
           setCustomerName("");
           setCustomerPhone("");
@@ -220,6 +333,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
           setShippingCost(0);
           setStatus("Pendiente");
           setOrderId(null);
+          setShippingItems([]);
           handleAutoGenerateCode();
         } else {
           alert(d.message || "Error al registrar envío");
@@ -310,21 +424,27 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
     
     // Check if there is already an existing shipping record for this order
     const existingShip = shippings.find(s => s.orderId === order.id);
+    const resolvedItems = resolveOrderItemsForShipping(order);
+
     if (existingShip) {
+      const enrichedExisting = enrichShippingWithOrderItems(existingShip);
       setDeliveryAddress(existingShip.deliveryAddress || "");
       setDeliveryHours(existingShip.deliveryHours || "");
       setComments(existingShip.comments || "");
       setStatus(existingShip.status || "Pendiente");
+      setShippingItems(enrichedExisting.items && enrichedExisting.items.length > 0 ? enrichedExisting.items : resolvedItems);
     } else {
       setDeliveryAddress("");
       setDeliveryHours("");
       setComments(`Venta Canal: ${order.canal || "Web"}. Metodo Pago: ${order.paymentMethod || "Web"}${order.notes ? ` - Notas: ${order.notes}` : ""}`);
       setStatus("Pendiente");
+      setShippingItems(resolvedItems);
     }
     
     setBranch(order.depositoOrigen === "Montevideo" ? "Montevideo" : "Pinamar");
     setShippingCost(order.shippingCost || 0);
     setOrderId(order.id);
+    setPreviewMode("form");
     setShowSalesModal(false);
   };
 
@@ -436,10 +556,52 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
     };
   }, [origins]);
 
-  const labelData = useMemo(() => {
+  const previewShipping = useMemo<Shipping | null>(() => {
+    if (previewMode === "form") {
+      const existingCreatedAt = editingId
+        ? shippings.find((s) => s.id === editingId)?.createdAt
+        : undefined;
+      return {
+        id: editingId || orderId || "BORRADOR",
+        orderNumber: orderNumber.trim() || "BORRADOR",
+        customerName: customerName.trim() || "Destinatario",
+        customerPhone: customerPhone.trim(),
+        deliveryHours: deliveryHours.trim(),
+        deliveryAddress: deliveryAddress.trim() || "Dirección pendiente",
+        comments: comments.trim(),
+        branch,
+        shippingCost,
+        status,
+        createdAt: existingCreatedAt || new Date().toISOString(),
+        orderId,
+        items: shippingItems
+      };
+    }
     if (!selectedShipping) return null;
-    return normalizeShippingLabelData(selectedShipping, mvdOrigin, pinOrigin);
-  }, [selectedShipping, mvdOrigin, pinOrigin]);
+    return enrichShippingWithOrderItems(selectedShipping);
+  }, [
+    previewMode,
+    editingId,
+    shippings,
+    orderId,
+    orderNumber,
+    customerName,
+    customerPhone,
+    deliveryHours,
+    deliveryAddress,
+    comments,
+    branch,
+    shippingCost,
+    status,
+    shippingItems,
+    selectedShipping,
+    enrichShippingWithOrderItems
+  ]);
+
+  const labelData = useMemo(() => {
+    if (!previewShipping) return null;
+    return normalizeShippingLabelData(previewShipping, mvdOrigin, pinOrigin);
+  }, [previewShipping, mvdOrigin, pinOrigin]);
 
   const labelBarcodeSvg = useMemo(() => {
     if (!labelData) return "";
@@ -455,7 +617,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
 
   // Function to isolatedly trigger printable version of the label
   const handlePrintLabel = (targetShipping?: Shipping) => {
-    const shipToPrint = targetShipping || selectedShipping;
+    const shipToPrint = targetShipping ? enrichShippingWithOrderItems(targetShipping) : previewShipping;
     if (!shipToPrint) return;
 
     const printWindow = window.open("", "_blank");
@@ -478,7 +640,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
   };
 
   const handleDownloadPDF = (targetShipping?: Shipping) => {
-    const shipToDownload = targetShipping || selectedShipping;
+    const shipToDownload = targetShipping ? enrichShippingWithOrderItems(targetShipping) : previewShipping;
     if (!shipToDownload) return;
 
     const printWindow = window.open("", "_blank");
@@ -684,6 +846,83 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
               />
             </div>
 
+            {/* PRODUCTOS DE LA VENTA (TALÓN INFERIOR DE ETIQUETA) */}
+            {shippingItems.length > 0 && (
+              <div className="sm:col-span-2 bg-zinc-900/70 border border-zinc-800 rounded-xl p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-400 block">
+                      Productos de la venta (Talón inferior de etiqueta)
+                    </span>
+                    <span className="text-[10px] text-zinc-400">
+                      Se imprimirán debajo de la línea de corte con SKU, nombre y cantidad
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShippingItems([])}
+                    className="text-[10px] font-semibold text-zinc-400 hover:text-rose-400 px-2 py-1 rounded bg-zinc-950 border border-zinc-800 cursor-pointer shrink-0"
+                  >
+                    Quitar todos
+                  </button>
+                </div>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-[11px] border-collapse">
+                    <thead>
+                      <tr className="text-[9px] uppercase tracking-wider text-zinc-400 border-b border-zinc-800">
+                        <th className="py-1 pr-2">SKU</th>
+                        <th className="py-1 pr-2">Producto</th>
+                        <th className="py-1 pr-2 text-right">Cant.</th>
+                        <th className="py-1 text-right w-7"></th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-zinc-800/70">
+                      {shippingItems.map((item, idx) => (
+                        <tr key={`${item.productId || "item"}-${item.variantId || idx}`}>
+                          <td className="py-1.5 pr-2 font-mono font-bold text-indigo-300 whitespace-nowrap">
+                            {item.sku || "-"}
+                          </td>
+                          <td className="py-1.5 pr-2 text-zinc-200">
+                            <span className="font-semibold">{item.productName}</span>
+                            {(item.sizeSelected || item.colorSelected) && (
+                              <span className="text-[10px] text-zinc-400 ml-1">
+                                ({[item.sizeSelected, item.colorSelected].filter(Boolean).join(" / ")})
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1.5 pr-2 text-right whitespace-nowrap">
+                            <input
+                              type="number"
+                              min={1}
+                              value={item.quantity}
+                              onChange={(e) => {
+                                const val = Math.max(1, Math.floor(Number(e.target.value) || 1));
+                                setShippingItems((prev) =>
+                                  prev.map((it, i) => (i === idx ? { ...it, quantity: val } : it))
+                                );
+                              }}
+                              className="w-12 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-right text-zinc-100 font-mono text-[11px]"
+                            />
+                          </td>
+                          <td className="py-1.5 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setShippingItems((prev) => prev.filter((_, i) => i !== idx))}
+                              className="text-zinc-500 hover:text-rose-400 p-0.5 cursor-pointer"
+                              title="Quitar artículo"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             {/* SUCURSAL */}
             <div className="space-y-1">
               <label className="text-[10px] font-extrabold uppercase tracking-wider text-zinc-400 block">
@@ -817,7 +1056,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
           </div>
 
           {/* Ticket preview card itself */}
-          {!selectedShipping || !labelData ? (
+          {!previewShipping || !labelData ? (
             <div className="bg-zinc-900/40 border border-dashed border-zinc-800 rounded-xl p-10 text-center text-zinc-500 flex flex-col items-center justify-center space-y-3 min-h-[350px]">
               <Truck className="h-10 w-10 text-zinc-700" />
               <p className="text-xs max-w-xs leading-relaxed">
@@ -1018,6 +1257,52 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {/* F. TALÓN INFERIOR CON LÍNEA DE CORTE Y DETALLE DE PRODUCTOS */}
+                {labelData.items.length > 0 && (
+                  <div className="pt-1.5">
+                    <div className="relative border-t-[1.5px] border-dashed border-black mt-1 pt-2.5 text-center">
+                      <span className="absolute -top-2 left-1/2 -translate-x-1/2 bg-white px-2 text-[7.5px] font-extrabold uppercase tracking-[0.14em] text-black whitespace-nowrap">
+                        ✂ CORTAR · TALÓN DE ARMADO
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2 mb-1">
+                      <span className="text-[9px] font-extrabold uppercase tracking-widest text-black">
+                        Productos del Pedido
+                      </span>
+                      <span className="text-[9px] font-extrabold text-black">
+                        {labelData.totalUnits} {labelData.totalUnits === 1 ? "unidad" : "unidades"}
+                      </span>
+                    </div>
+                    <table className="w-full border-collapse text-[9.5px] leading-tight text-black">
+                      <thead>
+                        <tr className="border-b border-black text-[7.5px] font-extrabold uppercase tracking-wider text-zinc-800">
+                          <th className="text-left pb-1 pr-2">SKU</th>
+                          <th className="text-left pb-1 pr-2">Producto</th>
+                          <th className="text-right pb-1 whitespace-nowrap">Cant.</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-zinc-200">
+                        {labelData.items.map((item, idx) => (
+                          <tr key={`${item.sku}-${idx}`}>
+                            <td className="py-1 pr-2 font-mono font-extrabold whitespace-nowrap align-top">
+                              {item.sku}
+                            </td>
+                            <td className="py-1 pr-2 font-semibold align-top break-words">
+                              <div>{item.productName}</div>
+                              {item.variantLabel && (
+                                <div className="text-[8px] font-medium text-zinc-700">{item.variantLabel}</div>
+                              )}
+                            </td>
+                            <td className="py-1 text-right font-extrabold whitespace-nowrap align-top">
+                              x{item.quantity}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
 
               {/* Split Print/Download/Preview Buttons */}
@@ -1052,9 +1337,9 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
               </div>
 
               {/* WhatsApp Notification Button */}
-              {selectedShipping.customerPhone ? (
+              {previewShipping.customerPhone ? (
                 <a
-                  href={getWhatsAppLink(selectedShipping)}
+                  href={getWhatsAppLink(previewShipping)}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs py-2.5 px-4 rounded-xl transition-all flex items-center justify-center gap-2 cursor-pointer text-center hover:scale-[1.01] active:scale-[0.99] shadow-[0_0_15px_rgba(16,185,129,0.15)]"
@@ -1125,9 +1410,12 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                   <tr 
                     key={ship.id} 
                     className={`hover:bg-zinc-900/30 transition-colors cursor-pointer ${
-                      selectedShipping?.id === ship.id ? "bg-indigo-600/5 border-l-2 border-indigo-500" : ""
+                      previewMode === "selected" && selectedShipping?.id === ship.id ? "bg-indigo-600/5 border-l-2 border-indigo-500" : ""
                     }`}
-                    onClick={() => setSelectedShipping(ship)}
+                    onClick={() => {
+                      setSelectedShipping(ship);
+                      setPreviewMode("selected");
+                    }}
                   >
                     {/* Order code */}
                     <td className="p-3 text-zinc-300 font-mono font-bold whitespace-nowrap">
@@ -1204,6 +1492,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
                           type="button"
                           onClick={() => {
                             setSelectedShipping(ship);
+                            setPreviewMode("selected");
                             handlePrintLabel(ship);
                           }}
                           className="p-1.5 hover:bg-zinc-800 rounded-lg text-zinc-400 hover:text-indigo-400 transition-colors cursor-pointer"
@@ -1437,13 +1726,13 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
       )}
 
       {/* PRINT SHEET PREVIEW MODAL */}
-      {showPrintPreviewModal && selectedShipping && (
+      {showPrintPreviewModal && previewShipping && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-zinc-950 border border-zinc-800 rounded-2xl p-5 w-full max-w-4xl max-h-[92vh] flex flex-col gap-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-900 pb-3 shrink-0">
               <div>
                 <h3 className="font-bold text-zinc-100 text-sm">
-                  Vista previa de impresión · Pedido {selectedShipping.orderNumber}
+                  Vista previa de impresión · Pedido {previewShipping.orderNumber}
                 </h3>
                 <p className="text-[11px] text-zinc-400">
                   Formato seleccionado: {printFormat === "compacto" ? "Termo/Ticket (80mm)" : printFormat === "ticket-a4" ? "Ticket en A4" : printFormat === "media-hoja" ? "Media Hoja A4 (A5)" : "Página Completa A4"}
@@ -1479,9 +1768,9 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
 
             <div className="flex-1 min-h-0 bg-zinc-200 rounded-xl overflow-auto p-4 flex justify-center">
               <iframe
-                title={`Vista previa etiqueta ${selectedShipping.orderNumber}`}
+                title={`Vista previa etiqueta ${previewShipping.orderNumber}`}
                 srcDoc={buildPrintableLabelHtml({
-                  shipping: selectedShipping,
+                  shipping: previewShipping,
                   mvdOrigin,
                   pinOrigin,
                   printFormat,
