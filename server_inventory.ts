@@ -71,7 +71,6 @@ export function getMovementTypeLabel(type: string): string {
     case "ajuste_negativo": return "Ajuste Negativo (-)";
     case "inventario_fisico": return "Conteo de Inventario Físico";
     case "anulacion": return "Anulación / Reversión";
-    case "devolucion_cliente": return "Devolución de Cliente";
     case "otro": return "Otro Movimiento";
     default: return type;
   }
@@ -470,7 +469,8 @@ export async function getArticleTraceability(
   }
 
   let totalCompras = 0;
-  let totalVentas = 0;
+  let totalVentasBrutas = 0;
+  let totalAnulaciones = 0;
   let totalTransferenciasSalida = 0;
   let totalTransferenciasEntrada = 0;
   let totalDevoluciones = 0;
@@ -488,7 +488,10 @@ export async function getArticleTraceability(
         if (qty > 0) totalCompras += qty;
         break;
       case "venta":
-        totalVentas += Math.abs(qty);
+        totalVentasBrutas += Math.abs(qty);
+        break;
+      case "anulacion":
+        totalAnulaciones += Math.abs(qty);
         break;
       case "transferencia_salida":
         totalTransferenciasSalida += Math.abs(qty);
@@ -520,9 +523,21 @@ export async function getArticleTraceability(
     }
   }
 
-  // If no formal 'stock_inicial' movement exists yet, deduce baseline
+  // Net real sales = gross recorded sales minus reversal/cancellation entries created on order edits/cancellations
+  const totalVentas = Math.max(0, totalVentasBrutas - totalAnulaciones);
+
+  // If no formal 'stock_inicial' movement exists yet, deduce baseline across all signed movement types
   if (stockInicial === 0) {
-    const netMovements = totalCompras - totalVentas - totalTransferenciasSalida + totalTransferenciasEntrada + totalAjustesPositivos - totalAjustesNegativos;
+    const netMovements =
+      totalCompras -
+      totalVentasBrutas +
+      totalAnulaciones +
+      totalDevolucionesCliente -
+      totalDevolucionesProveedor -
+      totalTransferenciasSalida +
+      totalTransferenciasEntrada +
+      totalAjustesPositivos -
+      totalAjustesNegativos;
     stockInicial = Math.max(0, currentTotal - netMovements);
   }
 
@@ -535,6 +550,8 @@ export async function getArticleTraceability(
     stockTotal: currentTotal,
     totalCompras,
     totalVentas,
+    totalVentasBrutas,
+    totalAnulaciones,
     totalTransferenciasSalida,
     totalTransferenciasEntrada,
     totalDevoluciones,

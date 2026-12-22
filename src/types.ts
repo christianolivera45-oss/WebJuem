@@ -1056,6 +1056,8 @@ export interface ArticleTraceabilitySummary {
   stockTotal: number;
   totalCompras: number;
   totalVentas: number;
+  totalVentasBrutas?: number;
+  totalAnulaciones?: number;
   totalTransferenciasSalida: number;
   totalTransferenciasEntrada: number;
   totalDevoluciones: number;

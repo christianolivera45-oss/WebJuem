@@ -851,12 +851,16 @@ export const DashboardTraceability: React.FC<DashboardTraceabilityProps> = ({
             {/* Total Vendido */}
             <div className="bg-[#030712]/80 border border-slate-800 rounded-2xl p-4 shadow-sm hover:border-blue-500/30 transition">
               <span className="text-[10px] font-black uppercase tracking-wider text-blue-400 block mb-1">
-                Total Vendido
+                Total Vendido (Neto)
               </span>
               <div className="text-xl sm:text-2xl font-black text-blue-300">
                 -{summary ? summary.totalVentas : 0} <span className="text-xs font-normal text-slate-500">u</span>
               </div>
-              <span className="text-[9px] text-slate-500 font-medium mt-1 block">Ventas aprobadas</span>
+              <span className="text-[9px] text-slate-500 font-medium mt-1 block">
+                {summary && (summary.totalAnulaciones || 0) > 0
+                  ? `${summary.totalVentasBrutas ?? summary.totalVentas} reg. − ${summary.totalAnulaciones} anul.`
+                  : "Ventas aprobadas netas"}
+              </span>
             </div>
 
             {/* Valoración Stock */}
@@ -874,8 +878,8 @@ export const DashboardTraceability: React.FC<DashboardTraceabilityProps> = ({
 
           </div>
 
-          {/* Segunda Fila de Indicadores: Transferencias, Devoluciones y Ajustes */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mt-3.5">
+          {/* Segunda Fila de Indicadores: Transferencias, Anulaciones, Devoluciones y Ajustes */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3.5 mt-3.5">
             <div className="bg-[#030712]/50 border border-slate-800/80 rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs">
               <span className="text-slate-400 text-[11px]">Traslados Enviados:</span>
               <span className="font-bold text-amber-300">
@@ -887,6 +891,13 @@ export const DashboardTraceability: React.FC<DashboardTraceabilityProps> = ({
               <span className="text-slate-400 text-[11px]">Traslados Recibidos:</span>
               <span className="font-bold text-indigo-300">
                 {summary ? summary.totalTransferenciasEntrada : 0} u
+              </span>
+            </div>
+
+            <div className="bg-[#030712]/50 border border-slate-800/80 rounded-xl px-3.5 py-2.5 flex items-center justify-between text-xs">
+              <span className="text-slate-400 text-[11px]">Anulaciones / Ediciones:</span>
+              <span className="font-bold text-rose-300">
+                +{summary ? (summary.totalAnulaciones || 0) : 0} u
               </span>
             </div>
 
@@ -1104,8 +1115,14 @@ export const DashboardTraceability: React.FC<DashboardTraceabilityProps> = ({
 
                       {/* Saldo de Stock */}
                       <td className="py-3.5 px-4 text-center font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                        {mov.stockAnterior !== undefined && mov.stockPosterior !== undefined ? (
-                          <div className="flex items-center justify-center gap-1">
+                        {(mov.movementType === "transferencia_salida" || mov.movementType === "transferencia_entrada") &&
+                        mov.stockAnterior === 0 &&
+                        mov.stockPosterior === 0 ? (
+                          <span className="text-slate-500" title="Traslado interno: no modifica el stock total">
+                            —
+                          </span>
+                        ) : mov.stockAnterior !== undefined && mov.stockPosterior !== undefined ? (
+                          <div className="flex items-center justify-center gap-1" title="Saldo total consolidado">
                             <span className="text-slate-400">{mov.stockAnterior}</span>
                             <span className="text-slate-600">➜</span>
                             <span className="font-bold text-[#F3E5AB]">{mov.stockPosterior}</span>

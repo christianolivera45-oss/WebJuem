@@ -1371,6 +1371,80 @@ async function sendPendingEmails(order: any, settings: any) {
   }
 }
 
+interface StockChangeEntry {
+  productId: number;
+  variantId: string | null;
+  pinQty: number;
+  mvdQty: number;
+  totalQty: number;
+  afterTotalStock: number;
+  sizeValue?: string | null;
+  colorName?: string | null;
+  comboParentLabel?: string | null;
+}
+
+function filterComboComponents(
+  compList: any[],
+  colorName?: string | null,
+  sizeValue?: string | null
+): any[] {
+  if (!Array.isArray(compList) || compList.length === 0) return [];
+  const norm = (v: any) => String(v || "").trim().toLowerCase();
+  const targetColor = norm(colorName);
+  const hasSpecificColor = Boolean(
+    targetColor && targetColor !== "general" && targetColor !== "único" && targetColor !== "unico"
+  );
+  const targetSize = norm(sizeValue);
+  const hasSpecificSize = Boolean(
+    targetSize && targetSize !== "general" && targetSize !== "único" && targetSize !== "unico"
+  );
+
+  const hasAnyComboColor = compList.some((c: any) => norm(c?.comboColor) !== "");
+  const hasAnyComboSize = compList.some((c: any) => {
+    const cs = norm(c?.comboSize);
+    return cs !== "" && cs !== "general" && cs !== "único" && cs !== "unico";
+  });
+
+  let filtered = compList;
+
+  if (hasAnyComboColor) {
+    if (hasSpecificColor) {
+      const matchedColor = filtered.filter((c: any) => {
+        const cc = norm(c?.comboColor);
+        return cc === "" || cc === targetColor;
+      });
+      if (matchedColor.some((c: any) => norm(c?.comboColor) === targetColor)) {
+        filtered = matchedColor;
+      } else {
+        const firstColor = norm(filtered.find((c: any) => norm(c?.comboColor) !== "")?.comboColor);
+        console.warn(`[combo] No exact comboColor match for "${colorName}", falling back to "${firstColor}"`);
+        filtered = filtered.filter((c: any) => {
+          const cc = norm(c?.comboColor);
+          return cc === "" || cc === firstColor;
+        });
+      }
+    } else {
+      const firstColor = norm(filtered.find((c: any) => norm(c?.comboColor) !== "")?.comboColor);
+      filtered = filtered.filter((c: any) => {
+        const cc = norm(c?.comboColor);
+        return cc === "" || cc === firstColor;
+      });
+    }
+  }
+
+  if (hasAnyComboSize && hasSpecificSize) {
+    const matchedSize = filtered.filter((c: any) => {
+      const cs = norm(c?.comboSize);
+      return cs === "" || cs === "general" || cs === "único" || cs === "unico" || cs === targetSize;
+    });
+    if (matchedSize.some((c: any) => norm(c?.comboSize) === targetSize)) {
+      filtered = matchedSize;
+    }
+  }
+
+  return filtered;
+}
+
 async function deductSingleItemStockDb(
   client: any,
   productId: any,
@@ -1378,13 +1452,15 @@ async function deductSingleItemStockDb(
   qty: number,
   sizeValue?: string | null,
   colorName?: string | null,
-  depositoOrigen?: string | null
+  depositoOrigen?: string | null,
+  changesOut?: StockChangeEntry[],
+  comboParentLabel?: string | null
 ): Promise<{ pinDeduct: number; mvdDeduct: number }> {
   if (qty <= 0) return { pinDeduct: 0, mvdDeduct: 0 };
 
   // Check if product is combo
   const prodCheck = await client.query(
-    "SELECT is_combo, combo_components FROM public.products WHERE id = $1;",
+    "SELECT is_combo, combo_components, codigo, name FROM public.products WHERE id = $1;",
     [productId]
   );
   
@@ -1392,7 +1468,9 @@ async function deductSingleItemStockDb(
     const isCombo = prodCheck.rows[0].is_combo === true;
     if (isCombo) {
       const components = prodCheck.rows[0].combo_components;
-      const compList = Array.isArray(components) ? components : (typeof components === 'string' ? JSON.parse(components) : []);
+      const rawCompList = Array.isArray(components) ? components : (typeof components === 'string' ? JSON.parse(components) : []);
+      const compList = filterComboComponents(rawCompList, colorName, sizeValue);
+      const parentLabel = prodCheck.rows[0].codigo || prodCheck.rows[0].name || String(productId);
       let totalPin = 0;
       let totalMvd = 0;
       for (const comp of compList) {
@@ -1401,7 +1479,17 @@ async function deductSingleItemStockDb(
         const compQty = qty * (Number(comp.quantity) || 1);
         const compColor = comp.comboColor || null;
         const compSize = comp.comboSize || "Único";
-        const res = await deductSingleItemStockDb(client, compId, compVarId, compQty, compSize, compColor, depositoOrigen);
+        const res = await deductSingleItemStockDb(
+          client,
+          compId,
+          compVarId,
+          compQty,
+          compSize,
+          compColor,
+          depositoOrigen,
+          changesOut,
+          comboParentLabel || parentLabel
+        );
         totalPin += res.pinDeduct;
         totalMvd += res.mvdDeduct;
       }
@@ -1523,6 +1611,19 @@ async function deductSingleItemStockDb(
          WHERE id = $4;`,
         [totalStock, totalPinamar, totalMontevideo, productId]
       );
+      if (changesOut) {
+        changesOut.push({
+          productId: Number(productId),
+          variantId: String(resolvedVariantId),
+          pinQty: pinDeduct,
+          mvdQty: mvdDeduct,
+          totalQty: qty,
+          afterTotalStock: totalStock,
+          sizeValue,
+          colorName,
+          comboParentLabel: comboParentLabel || null
+        });
+      }
     }
     return { pinDeduct, mvdDeduct };
   } else if (productId) {
@@ -1551,15 +1652,30 @@ async function deductSingleItemStockDb(
         }
       }
 
-      await client.query(
+      const updRes = await client.query(
         `UPDATE public.products 
          SET stock = GREATEST(0, stock - $1), 
              stock_pinamar = GREATEST(0, stock_pinamar - $2), 
              stock_montevideo = GREATEST(0, stock_montevideo - $3), 
              updated_at = NOW() 
-         WHERE id = $4;`,
+         WHERE id = $4
+         RETURNING stock;`,
         [qty, pinDeduct, mvdDeduct, productId]
       );
+      const afterTotalStock = Number(updRes.rows[0]?.stock ?? 0);
+      if (changesOut) {
+        changesOut.push({
+          productId: Number(productId),
+          variantId: null,
+          pinQty: pinDeduct,
+          mvdQty: mvdDeduct,
+          totalQty: qty,
+          afterTotalStock,
+          sizeValue,
+          colorName,
+          comboParentLabel: comboParentLabel || null
+        });
+      }
     }
     return { pinDeduct, mvdDeduct };
   }
@@ -1578,78 +1694,106 @@ async function deductStockDb(client: any, orderId: string): Promise<void> {
     "SELECT product_id, variant_id, quantity, product_name, size_selected, color_selected, unit_price, sku FROM public.order_items WHERE order_id = $1;",
     [orderId]
   );
+  const isUuid = (val: any) => typeof val === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
   
   for (const item of itemsRes.rows) {
     const qty = Number(item.quantity);
     if (qty <= 0) continue;
-    const { pinDeduct, mvdDeduct } = await deductSingleItemStockDb(client, item.product_id, item.variant_id || null, qty, item.size_selected, item.color_selected, depositoOrigen);
+    const changes: StockChangeEntry[] = [];
+    await deductSingleItemStockDb(
+      client,
+      item.product_id,
+      item.variant_id || null,
+      qty,
+      item.size_selected,
+      item.color_selected,
+      depositoOrigen,
+      changes
+    );
 
-    // Record traceability movement for sale
+    // Record traceability movements on actual deducted products/components
     try {
-      const pCheck = await client.query("SELECT name, codigo, stock, stock_pinamar, stock_montevideo, precio_compra FROM public.products WHERE id = $1;", [item.product_id]);
-      const pName = pCheck.rows[0]?.name || item.product_name;
-      const pSku = item.sku || pCheck.rows[0]?.codigo || null;
-      const pCost = Number(pCheck.rows[0]?.precio_compra || 0);
-      const curPin = Number(pCheck.rows[0]?.stock_pinamar || 0);
-      const curMvd = Number(pCheck.rows[0]?.stock_montevideo || 0);
+      const targetChanges: StockChangeEntry[] = changes.length > 0
+        ? changes
+        : [{
+            productId: Number(item.product_id),
+            variantId: item.variant_id || null,
+            pinQty: depositoOrigen === "Montevideo" ? 0 : qty,
+            mvdQty: depositoOrigen === "Montevideo" ? qty : 0,
+            totalQty: qty,
+            afterTotalStock: 0,
+            sizeValue: item.size_selected,
+            colorName: item.color_selected,
+            comboParentLabel: null
+          }];
 
-      const recordMov = async (branch: string, amount: number, curBranchStock: number, obsSuffix = "") => {
-        if (amount <= 0) return;
-        await recordInventoryMovement(client, {
-          productId: Number(item.product_id),
-          variantId: item.variant_id || null,
-          sku: pSku,
-          productName: pName,
-          variantName: item.size_selected || item.color_selected ? `${item.size_selected || 'Único'} / ${item.color_selected || 'General'}` : null,
-          quantity: -amount,
-          movementType: "venta",
-          stockAnterior: curBranchStock + amount,
-          stockPosterior: curBranchStock,
-          sucursalOrigen: branch,
-          usuario: "Venta Confirmada",
-          referenciaTipo: "order",
-          referenciaId: orderId,
-          referenciaNumero: `#PED-${orderId.substring(0, 8).toUpperCase()}`,
-          entidadAsociada: customerName,
-          costoUnitario: pCost,
-          precioUnitario: Number(item.unit_price || 0),
-          motivo: "Venta de artículo",
-          observaciones: `Descuento automático de inventario por venta aprobada${obsSuffix}`,
-          estado: "confirmada"
-        });
-      };
+      for (const ch of targetChanges) {
+        const pCheck = await client.query(
+          "SELECT name, codigo, stock, precio_compra FROM public.products WHERE id = $1;",
+          [ch.productId]
+        );
+        const pRow = pCheck.rows[0];
+        const pName = pRow?.name || item.product_name;
+        const pCost = Number(pRow?.precio_compra || 0);
+        const curTotalStock = changes.length > 0 ? ch.afterTotalStock : Number(pRow?.stock || 0);
 
-      if (pinDeduct > 0 && mvdDeduct > 0) {
-        await recordMov("Pinamar", pinDeduct, curPin, " (unidades Pinamar)");
-        await recordMov("Montevideo", mvdDeduct, curMvd, " (unidades Montevideo)");
-      } else if (pinDeduct > 0) {
-        await recordMov("Pinamar", pinDeduct, curPin);
-      } else if (mvdDeduct > 0) {
-        await recordMov("Montevideo", mvdDeduct, curMvd);
-      } else {
-        const curStock = Number(pCheck.rows[0]?.stock || 0);
-        await recordInventoryMovement(client, {
-          productId: Number(item.product_id),
-          variantId: item.variant_id || null,
-          sku: pSku,
-          productName: pName,
-          variantName: item.size_selected || item.color_selected ? `${item.size_selected || 'Único'} / ${item.color_selected || 'General'}` : null,
-          quantity: -qty,
-          movementType: "venta",
-          stockAnterior: curStock + qty,
-          stockPosterior: curStock,
-          sucursalOrigen: depositoOrigen || "Montevideo",
-          usuario: "Venta Confirmada",
-          referenciaTipo: "order",
-          referenciaId: orderId,
-          referenciaNumero: `#PED-${orderId.substring(0, 8).toUpperCase()}`,
-          entidadAsociada: customerName,
-          costoUnitario: pCost,
-          precioUnitario: Number(item.unit_price || 0),
-          motivo: "Venta de artículo",
-          observaciones: "Descuento automático de inventario por venta aprobada",
-          estado: "confirmada"
-        });
+        let vSku: string | null = null;
+        let vName: string | null = ch.sizeValue || ch.colorName
+          ? `${ch.sizeValue || "Único"} / ${ch.colorName || "General"}`
+          : null;
+        if (ch.variantId && isUuid(ch.variantId)) {
+          const vRes = await client.query(
+            "SELECT sku, size_value, color_name FROM public.product_variants WHERE id = $1;",
+            [ch.variantId]
+          );
+          if (vRes.rows.length > 0) {
+            vSku = vRes.rows[0].sku || null;
+            if (vRes.rows[0].size_value || vRes.rows[0].color_name) {
+              vName = `${vRes.rows[0].size_value || "Único"} / ${vRes.rows[0].color_name || "General"}`;
+            }
+          }
+        }
+        const pSku = vSku || (!ch.comboParentLabel ? item.sku : null) || pRow?.codigo || null;
+        const comboTag = ch.comboParentLabel ? ` (Combo ${ch.comboParentLabel})` : "";
+        const motivo = ch.comboParentLabel ? `Venta de artículo${comboTag}` : "Venta de artículo";
+
+        const recordMov = async (branch: string, amount: number, beforeTotal: number, afterTotal: number, obsSuffix = "") => {
+          if (amount <= 0) return;
+          await recordInventoryMovement(client, {
+            productId: ch.productId,
+            variantId: ch.variantId && isUuid(ch.variantId) ? ch.variantId : null,
+            sku: pSku,
+            productName: pName,
+            variantName: vName,
+            quantity: -amount,
+            movementType: "venta",
+            stockAnterior: beforeTotal,
+            stockPosterior: afterTotal,
+            sucursalOrigen: branch,
+            usuario: "Venta Confirmada",
+            referenciaTipo: "order",
+            referenciaId: orderId,
+            referenciaNumero: `#PED-${orderId.substring(0, 8).toUpperCase()}`,
+            entidadAsociada: customerName,
+            costoUnitario: pCost,
+            precioUnitario: Number(item.unit_price || 0),
+            motivo,
+            observaciones: `Descuento automático de inventario por venta aprobada${comboTag}${obsSuffix}`,
+            estado: "confirmada"
+          });
+        };
+
+        if (ch.pinQty > 0 && ch.mvdQty > 0) {
+          const afterPinTotal = curTotalStock + ch.mvdQty;
+          await recordMov("Pinamar", ch.pinQty, afterPinTotal + ch.pinQty, afterPinTotal, " (unidades Pinamar)");
+          await recordMov("Montevideo", ch.mvdQty, afterPinTotal, curTotalStock, " (unidades Montevideo)");
+        } else if (ch.pinQty > 0) {
+          await recordMov("Pinamar", ch.pinQty, curTotalStock + ch.pinQty, curTotalStock);
+        } else if (ch.mvdQty > 0) {
+          await recordMov("Montevideo", ch.mvdQty, curTotalStock + ch.mvdQty, curTotalStock);
+        } else {
+          await recordMov(depositoOrigen || "Montevideo", ch.totalQty, curTotalStock + ch.totalQty, curTotalStock);
+        }
       }
     } catch (movErr) {
       console.error("Error recording sale movement:", movErr);
@@ -1670,7 +1814,8 @@ function deductSingleItemStockMemory(
   if (!dbProd) return;
 
   if (dbProd.isCombo) {
-    const compList = dbProd.comboComponents || [];
+    const rawCompList = dbProd.comboComponents || [];
+    const compList = filterComboComponents(rawCompList, colorName, sizeValue);
     for (const comp of compList) {
       const compQty = qty * (Number(comp.quantity) || 1);
       const compColor = comp.comboColor || null;
@@ -1780,13 +1925,15 @@ async function reintegrateSingleItemStockDb(
   qty: number,
   depositoOrigen: string,
   sizeValue?: string | null,
-  colorName?: string | null
+  colorName?: string | null,
+  changesOut?: StockChangeEntry[],
+  comboParentLabel?: string | null
 ): Promise<void> {
   if (qty <= 0) return;
 
   // Check if product is combo
   const prodCheck = await client.query(
-    "SELECT is_combo, combo_components FROM public.products WHERE id = $1;",
+    "SELECT is_combo, combo_components, codigo, name FROM public.products WHERE id = $1;",
     [productId]
   );
   
@@ -1794,14 +1941,26 @@ async function reintegrateSingleItemStockDb(
     const isCombo = prodCheck.rows[0].is_combo === true;
     if (isCombo) {
       const components = prodCheck.rows[0].combo_components;
-      const compList = Array.isArray(components) ? components : (typeof components === 'string' ? JSON.parse(components) : []);
+      const rawCompList = Array.isArray(components) ? components : (typeof components === 'string' ? JSON.parse(components) : []);
+      const compList = filterComboComponents(rawCompList, colorName, sizeValue);
+      const parentLabel = prodCheck.rows[0].codigo || prodCheck.rows[0].name || String(productId);
       for (const comp of compList) {
         const compId = comp.productId;
         const compVarId = comp.variantId || null;
         const compQty = qty * (Number(comp.quantity) || 1);
         const compColor = comp.comboColor || null;
         const compSize = comp.comboSize || "Único";
-        await reintegrateSingleItemStockDb(client, compId, compVarId, compQty, depositoOrigen, compSize, compColor);
+        await reintegrateSingleItemStockDb(
+          client,
+          compId,
+          compVarId,
+          compQty,
+          depositoOrigen,
+          compSize,
+          compColor,
+          changesOut,
+          comboParentLabel || parentLabel
+        );
       }
       return; // Do NOT touch stock from the combo itself!
     }
@@ -1900,17 +2059,45 @@ async function reintegrateSingleItemStockDb(
          WHERE id = $4;`,
         [totalStock, totalPinamar, totalMontevideo, productId]
       );
+      if (changesOut) {
+        changesOut.push({
+          productId: Number(productId),
+          variantId: String(resolvedVariantId),
+          pinQty: pinAdd,
+          mvdQty: mvdAdd,
+          totalQty: qty,
+          afterTotalStock: totalStock,
+          sizeValue,
+          colorName,
+          comboParentLabel: comboParentLabel || null
+        });
+      }
     }
   } else if (productId) {
-    await client.query(
+    const updRes = await client.query(
       `UPDATE public.products 
        SET stock = stock + $1, 
            stock_pinamar = stock_pinamar + $2, 
            stock_montevideo = stock_montevideo + $3, 
            updated_at = NOW() 
-       WHERE id = $4;`,
+       WHERE id = $4
+       RETURNING stock;`,
       [qty, pinAdd, mvdAdd, productId]
     );
+    const afterTotalStock = Number(updRes.rows[0]?.stock ?? 0);
+    if (changesOut) {
+      changesOut.push({
+        productId: Number(productId),
+        variantId: null,
+        pinQty: pinAdd,
+        mvdQty: mvdAdd,
+        totalQty: qty,
+        afterTotalStock,
+        sizeValue,
+        colorName,
+        comboParentLabel: comboParentLabel || null
+      });
+    }
   }
 }
 
@@ -1919,39 +2106,88 @@ async function reintegrateStockDb(client: any, orderId: string, depositoOrigen: 
     "SELECT product_id, variant_id, quantity, product_name, size_selected, color_selected, unit_price, sku FROM public.order_items WHERE order_id = $1;",
     [orderId]
   );
+  const isUuid = (val: any) => typeof val === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
   
   for (const item of itemsRes.rows) {
     const qty = Number(item.quantity);
     if (qty <= 0) continue;
-    await reintegrateSingleItemStockDb(client, item.product_id, item.variant_id || null, qty, depositoOrigen, item.size_selected, item.color_selected);
+    const changes: StockChangeEntry[] = [];
+    await reintegrateSingleItemStockDb(
+      client,
+      item.product_id,
+      item.variant_id || null,
+      qty,
+      depositoOrigen,
+      item.size_selected,
+      item.color_selected,
+      changes
+    );
 
     try {
-      const pCheck = await client.query("SELECT name, codigo, stock, precio_compra FROM public.products WHERE id = $1;", [item.product_id]);
-      const pName = pCheck.rows[0]?.name || item.product_name;
-      const pSku = item.sku || pCheck.rows[0]?.codigo || null;
-      const pCost = Number(pCheck.rows[0]?.precio_compra || 0);
-      const curStock = Number(pCheck.rows[0]?.stock || 0);
+      const targetChanges: StockChangeEntry[] = changes.length > 0
+        ? changes
+        : [{
+            productId: Number(item.product_id),
+            variantId: item.variant_id || null,
+            pinQty: String(depositoOrigen).toLowerCase() === "montevideo" ? 0 : qty,
+            mvdQty: String(depositoOrigen).toLowerCase() === "montevideo" ? qty : 0,
+            totalQty: qty,
+            afterTotalStock: 0,
+            sizeValue: item.size_selected,
+            colorName: item.color_selected,
+            comboParentLabel: null
+          }];
 
-      await recordInventoryMovement(client, {
-        productId: Number(item.product_id),
-        variantId: item.variant_id || null,
-        sku: pSku,
-        productName: pName,
-        variantName: item.size_selected || item.color_selected ? `${item.size_selected || 'Único'} / ${item.color_selected || 'General'}` : null,
-        quantity: qty,
-        movementType: "anulacion",
-        stockAnterior: Math.max(0, curStock - qty),
-        stockPosterior: curStock,
-        sucursalOrigen: depositoOrigen || "Montevideo",
-        usuario: "Administrador",
-        referenciaTipo: "order",
-        referenciaId: orderId,
-        referenciaNumero: `#PED-${orderId.substring(0, 8).toUpperCase()}`,
-        motivo: "Anulación / Cancelación de venta",
-        observaciones: "Reintegro de stock por cancelación o modificación de pedido",
-        costoUnitario: pCost,
-        estado: "confirmada"
-      });
+      for (const ch of targetChanges) {
+        const pCheck = await client.query(
+          "SELECT name, codigo, stock, precio_compra FROM public.products WHERE id = $1;",
+          [ch.productId]
+        );
+        const pRow = pCheck.rows[0];
+        const pName = pRow?.name || item.product_name;
+        const pCost = Number(pRow?.precio_compra || 0);
+        const curStock = changes.length > 0 ? ch.afterTotalStock : Number(pRow?.stock || 0);
+
+        let vSku: string | null = null;
+        let vName: string | null = ch.sizeValue || ch.colorName
+          ? `${ch.sizeValue || "Único"} / ${ch.colorName || "General"}`
+          : null;
+        if (ch.variantId && isUuid(ch.variantId)) {
+          const vRes = await client.query(
+            "SELECT sku, size_value, color_name FROM public.product_variants WHERE id = $1;",
+            [ch.variantId]
+          );
+          if (vRes.rows.length > 0) {
+            vSku = vRes.rows[0].sku || null;
+            if (vRes.rows[0].size_value || vRes.rows[0].color_name) {
+              vName = `${vRes.rows[0].size_value || "Único"} / ${vRes.rows[0].color_name || "General"}`;
+            }
+          }
+        }
+        const pSku = vSku || (!ch.comboParentLabel ? item.sku : null) || pRow?.codigo || null;
+        const comboTag = ch.comboParentLabel ? ` (Combo ${ch.comboParentLabel})` : "";
+
+        await recordInventoryMovement(client, {
+          productId: ch.productId,
+          variantId: ch.variantId && isUuid(ch.variantId) ? ch.variantId : null,
+          sku: pSku,
+          productName: pName,
+          variantName: vName,
+          quantity: ch.totalQty,
+          movementType: "anulacion",
+          stockAnterior: Math.max(0, curStock - ch.totalQty),
+          stockPosterior: curStock,
+          sucursalOrigen: depositoOrigen || "Montevideo",
+          usuario: "Administrador",
+          referenciaTipo: "order",
+          referenciaId: orderId,
+          referenciaNumero: `#PED-${orderId.substring(0, 8).toUpperCase()}`,
+          motivo: `Anulación / Cancelación de venta${comboTag}`,
+          observaciones: `Reintegro de stock por cancelación o modificación de pedido${comboTag}`,
+          costoUnitario: pCost,
+          estado: "confirmada"
+        });
+      }
     } catch (movErr) {
       console.error("Error recording reintegration movement:", movErr);
     }
@@ -1971,7 +2207,8 @@ function reintegrateSingleItemStockMemory(
   if (!dbProd) return;
 
   if (dbProd.isCombo) {
-    const compList = dbProd.comboComponents || [];
+    const rawCompList = dbProd.comboComponents || [];
+    const compList = filterComboComponents(rawCompList, colorName, sizeValue);
     for (const comp of compList) {
       const compQty = qty * (Number(comp.quantity) || 1);
       const compColor = comp.comboColor || null;
@@ -3926,11 +4163,11 @@ async function initPostgresStore(): Promise<ShopState | null> {
       const skuRepairRes = await pool.query(`
         UPDATE public.order_items oi
         SET sku = matched.variant_sku,
-            variant_id = COALESCE(NULLIF(TRIM(oi.variant_id), ''), matched.variant_id)
+            variant_id = COALESCE(oi.variant_id, matched.variant_id)
         FROM (
           SELECT DISTINCT ON (oi2.id)
             oi2.id AS oi_id,
-            pv.id::text AS variant_id,
+            pv.id AS variant_id,
             TRIM(pv.sku) AS variant_sku
           FROM public.order_items oi2
           JOIN public.product_variants pv
@@ -3938,9 +4175,9 @@ async function initPostgresStore(): Promise<ShopState | null> {
            AND pv.active IS NOT FALSE
           WHERE TRIM(COALESCE(pv.sku, '')) <> ''
             AND (
-              (NULLIF(TRIM(oi2.variant_id), '') IS NOT NULL AND pv.id::text = TRIM(oi2.variant_id))
+              (oi2.variant_id IS NOT NULL AND pv.id = oi2.variant_id)
               OR (
-                NULLIF(TRIM(oi2.variant_id), '') IS NULL
+                oi2.variant_id IS NULL
                 AND (
                   (NULLIF(TRIM(oi2.size_selected), '') IS NOT NULL AND NULLIF(TRIM(oi2.color_selected), '') IS NOT NULL
                    AND LOWER(TRIM(COALESCE(pv.size_value, ''))) = LOWER(TRIM(oi2.size_selected))
@@ -3952,7 +4189,7 @@ async function initPostgresStore(): Promise<ShopState | null> {
                 )
               )
             )
-          ORDER BY oi2.id, CASE WHEN pv.id::text = TRIM(COALESCE(oi2.variant_id, '')) THEN 0 ELSE 1 END
+          ORDER BY oi2.id, CASE WHEN oi2.variant_id IS NOT NULL AND pv.id = oi2.variant_id THEN 0 ELSE 1 END
         ) matched
         WHERE oi.id = matched.oi_id
           AND COALESCE(TRIM(oi.sku), '') <> matched.variant_sku;
@@ -7435,6 +7672,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
             try {
               const pId = Number(item.productId);
               if (pId) {
+                const trProdCheck = await client.query("SELECT stock FROM public.products WHERE id = $1;", [pId]);
+                const totalStockAfterTransfer = Number(trProdCheck.rows[0]?.stock || 0);
                 await recordInventoryMovement(client, {
                   productId: pId,
                   variantId: item.variantId || null,
@@ -7443,6 +7682,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                   variantName: item.variantName || null,
                   quantity: -item.quantity,
                   movementType: "transferencia_salida",
+                  stockAnterior: totalStockAfterTransfer,
+                  stockPosterior: totalStockAfterTransfer,
                   sucursalOrigen: fromDeposito,
                   sucursalDestino: toDeposito,
                   usuario: "Administrador",
@@ -7462,6 +7703,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                   variantName: item.variantName || null,
                   quantity: item.quantity,
                   movementType: "transferencia_entrada",
+                  stockAnterior: totalStockAfterTransfer,
+                  stockPosterior: totalStockAfterTransfer,
                   sucursalOrigen: fromDeposito,
                   sucursalDestino: toDeposito,
                   usuario: "Administrador",
@@ -13130,37 +13373,47 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                   );
                   const pRow = pCheck.rows[0];
                   const isComboProd = pRow?.is_combo === true;
-                  const compList = isComboProd
+                  const rawCompList = isComboProd
                     ? (Array.isArray(pRow.combo_components) ? pRow.combo_components : (typeof pRow.combo_components === "string" ? JSON.parse(pRow.combo_components) : []))
+                    : [];
+                  const compList = isComboProd
+                    ? filterComboComponents(rawCompList, retItem.colorSelected || null, retItem.sizeSelected || null)
                     : [];
 
                   if (isComboProd && compList.length > 0) {
+                    const isUuidLocal = (val: any) => typeof val === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
                     for (const comp of compList) {
                       const compIdNum = Number(comp.productId);
                       const compQty = retItem.quantityReturned * (Number(comp.quantity) || 1);
                       if (!Number.isFinite(compIdNum) || compQty <= 0) continue;
                       const compCheck = await client.query(
-                        "SELECT name, codigo, stock_pinamar, stock_montevideo, precio_compra FROM public.products WHERE id = $1;",
+                        "SELECT name, codigo, stock, stock_pinamar, stock_montevideo, precio_compra FROM public.products WHERE id = $1;",
                         [compIdNum]
                       );
                       const compRow = compCheck.rows[0];
-                      const curCompBranchStock = depositoDestino === "Montevideo"
-                        ? Number(compRow?.stock_montevideo || 0)
-                        : Number(compRow?.stock_pinamar || 0);
+                      const curCompTotalStock = Number(compRow?.stock || 0);
+                      let compVarSku: string | null = null;
+                      if (comp.variantId && isUuidLocal(comp.variantId)) {
+                        const cvRes = await client.query(
+                          "SELECT sku FROM public.product_variants WHERE id = $1;",
+                          [comp.variantId]
+                        );
+                        compVarSku = cvRes.rows[0]?.sku || null;
+                      }
                       await client.query("SAVEPOINT sp_inv_mov;");
                       try {
                         await recordInventoryMovement(
                           client,
                           {
                             productId: compIdNum,
-                            variantId: comp.variantId || null,
-                            sku: compRow?.codigo || null,
+                            variantId: comp.variantId && isUuidLocal(comp.variantId) ? comp.variantId : null,
+                            sku: compVarSku || compRow?.codigo || null,
                             productName: compRow?.name || `Componente #${compIdNum}`,
                             variantName: comp.comboSize || comp.comboColor ? `${comp.comboSize || "Único"} / ${comp.comboColor || "General"}` : null,
                             quantity: compQty,
                             movementType: "devolucion_cliente",
-                            stockAnterior: Math.max(0, curCompBranchStock - compQty),
-                            stockPosterior: curCompBranchStock,
+                            stockAnterior: Math.max(0, curCompTotalStock - compQty),
+                            stockPosterior: curCompTotalStock,
                             sucursalOrigen: depositoDestino,
                             usuario: "Administrador",
                             referenciaTipo: "order",
@@ -13182,9 +13435,7 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                       }
                     }
                   } else {
-                    const curBranchStock = depositoDestino === "Montevideo"
-                      ? Number(pRow?.stock_montevideo || 0)
-                      : Number(pRow?.stock_pinamar || 0);
+                    const curTotalRetStock = Number(pRow?.stock || 0);
                     await client.query("SAVEPOINT sp_inv_mov;");
                     try {
                       await recordInventoryMovement(
@@ -13197,8 +13448,8 @@ No añadas formato markdown (como \`\`\`json) ni texto explicativo. Solo el JSON
                           variantName: retItem.sizeSelected || retItem.colorSelected ? `${retItem.sizeSelected || "Único"} / ${retItem.colorSelected || "General"}` : null,
                           quantity: retItem.quantityReturned,
                           movementType: "devolucion_cliente",
-                          stockAnterior: Math.max(0, curBranchStock - retItem.quantityReturned),
-                          stockPosterior: curBranchStock,
+                          stockAnterior: Math.max(0, curTotalRetStock - retItem.quantityReturned),
+                          stockPosterior: curTotalRetStock,
                           sucursalOrigen: depositoDestino,
                           usuario: "Administrador",
                           referenciaTipo: "order",

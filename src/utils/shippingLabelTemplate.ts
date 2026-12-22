@@ -352,11 +352,16 @@ const CODE128_PATTERNS: string[] = [
   "114131","311141","411131","211412","211214","211232","2331112"
 ];
 
+export interface Code128EncodedBars {
+  safeText: string;
+  totalWidth: number;
+  bars: Array<{ x: number; width: number }>;
+}
+
 /**
- * Generates a crisp, valid Code 128B vector SVG barcode (black bars on white/transparent)
- * compatible with inline React preview, browser print, and html2canvas PDF export.
+ * Encodes ASCII text (32..126) into valid Code 128B bar coordinates with quiet zones.
  */
-export function generateCode128Svg(text: string, heightPx: number = 34): string {
+export function encodeCode128Bars(text: string, quietZoneModules: number = 4): Code128EncodedBars {
   const safeText = (text || "JUEM").replace(/[^\x20-\x7E]/g, "").slice(0, 24) || "JUEM";
   const START_B = 104;
   const STOP = 106;
@@ -374,8 +379,8 @@ export function generateCode128Svg(text: string, heightPx: number = 34): string 
   codes.push(checksum % 103);
   codes.push(STOP);
 
-  let x = 0;
-  const rects: string[] = [];
+  let x = quietZoneModules;
+  const bars: Array<{ x: number; width: number }> = [];
 
   for (const code of codes) {
     const pattern = CODE128_PATTERNS[code] || CODE128_PATTERNS[0];
@@ -383,13 +388,67 @@ export function generateCode128Svg(text: string, heightPx: number = 34): string 
       const width = Number(pattern[j]);
       const isBar = j % 2 === 0;
       if (isBar) {
-        rects.push(`<rect x="${x}" y="0" width="${width}" height="${heightPx}" fill="#000000" />`);
+        bars.push({ x, width });
       }
       x += width;
     }
   }
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${x} ${heightPx}" preserveAspectRatio="none" shape-rendering="crispEdges" style="display:block;width:100%;height:${heightPx}px;background:#ffffff;" aria-label="Código de barras ${escapeHtml(safeText)}">${rects.join("")}</svg>`;
+  return {
+    safeText,
+    totalWidth: x + quietZoneModules,
+    bars
+  };
+}
+
+/**
+ * Generates a crisp, lossless high-DPI PNG data URL for Code 128B barcodes.
+ * Unlike inline SVGs, PNG images render identically and without distortion in html2canvas/html2pdf.
+ */
+export function generateCode128PngDataUrl(
+  text: string,
+  heightPx: number = 34,
+  modulePx: number = 5,
+  quietZoneModules: number = 4
+): string | null {
+  if (typeof document === "undefined") return null;
+  try {
+    const encoded = encodeCode128Bars(text, quietZoneModules);
+    const canvas = document.createElement("canvas");
+    const canvasWidth = encoded.totalWidth * modulePx;
+    const canvasHeight = Math.max(40, Math.round(heightPx * modulePx));
+    canvas.width = canvasWidth;
+    canvas.height = canvasHeight;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+    ctx.fillStyle = "#000000";
+    for (const bar of encoded.bars) {
+      ctx.fillRect(bar.x * modulePx, 0, bar.width * modulePx, canvasHeight);
+    }
+
+    return canvas.toDataURL("image/png");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Generates a crisp, valid Code 128B vector SVG barcode (black bars on white background)
+ * with explicit width/height attributes for consistent rendering.
+ */
+export function generateCode128Svg(text: string, heightPx: number = 34): string {
+  const encoded = encodeCode128Bars(text, 4);
+  const rects = encoded.bars.map(
+    bar => `<rect x="${bar.x}" y="0" width="${bar.width}" height="${heightPx}" fill="#000000" />`
+  );
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${encoded.totalWidth}" height="${heightPx}" viewBox="0 0 ${encoded.totalWidth} ${heightPx}" preserveAspectRatio="none" shape-rendering="crispEdges" style="display:block;width:100%;height:${heightPx}px;background:#ffffff;" aria-label="Código de barras ${escapeHtml(encoded.safeText)}"><rect x="0" y="0" width="${encoded.totalWidth}" height="${heightPx}" fill="#ffffff" />${rects.join("")}</svg>`;
 }
 
 /**
@@ -411,10 +470,12 @@ export function buildPrintableLabelHtml(params: {
   const isMediaHoja = printFormat === "media-hoja";
   const isNarrow = isCompact || isTicketA4;
 
-  const barcodeSvg = generateCode128Svg(
-    data.barcodeValue,
-    isCompact ? 28 : isTicketA4 ? 32 : isMediaHoja ? 34 : 42
-  );
+  const barcodeHeightPx = isCompact ? 28 : isTicketA4 ? 32 : isMediaHoja ? 34 : 42;
+  const barcodePngDataUrl =
+    mode === "pdf" ? generateCode128PngDataUrl(data.barcodeValue, barcodeHeightPx, 5, 4) : null;
+  const barcodeMarkup = barcodePngDataUrl
+    ? `<img src="${barcodePngDataUrl}" alt="Código de barras ${escapeHtml(data.barcodeValue)}" class="barcode-img" style="display:block;width:100%;height:${barcodeHeightPx}px;background:#ffffff;image-rendering:pixelated;image-rendering:crisp-edges;" />`
+    : generateCode128Svg(data.barcodeValue, barcodeHeightPx);
 
   // Dimension & typography scale tailored cleanly per physical paper size
   const compactHeightMm = data.items.length > 0 ? Math.min(220, 155 + data.items.length * 8) : 150;
@@ -1025,7 +1086,7 @@ export function buildPrintableLabelHtml(params: {
           <div class="order-info-line"><strong>Origen:</strong> ${escapeHtml(data.branch)}</div>
         </div>
         <div class="barcode-col">
-          <div class="barcode-frame">${barcodeSvg}</div>
+          <div class="barcode-frame">${barcodeMarkup}</div>
           <div class="barcode-caption">${escapeHtml(data.barcodeValue)}${data.shortId && data.shortId !== data.barcodeValue ? ` · ${escapeHtml(data.shortId)}` : ""}</div>
         </div>
       </footer>
@@ -1107,23 +1168,35 @@ export function buildPrintableLabelHtml(params: {
             var opt = {
               margin: marginValue,
               filename: "Etiqueta_${escapeHtml(data.orderNumber)}.pdf",
-              image: { type: "jpeg", quality: 0.98 },
-              html2canvas: { scale: 3, useCORS: true, backgroundColor: "#ffffff", logging: false },
+              image: { type: "png", quality: 1 },
+              html2canvas: { scale: 3, useCORS: true, backgroundColor: "#ffffff", logging: false, imageTimeout: 15000 },
               jsPDF: { unit: "mm", format: format, orientation: orientation }
             };
             var overlay = document.createElement("div");
             overlay.style.cssText = "position:fixed;inset:0;background:rgba(255,255,255,0.95);display:flex;flex-direction:column;justify-content:center;align-items:center;font-family:Arial,Helvetica,sans-serif;color:#111;z-index:99999;";
             overlay.innerHTML = '<div style="font-size:17px;font-weight:700;margin-bottom:6px;">Generando PDF de la etiqueta...</div><div style="font-size:13px;color:#555;">Por favor, espere un momento.</div>';
             document.body.appendChild(overlay);
-            setTimeout(function() {
-              html2pdf().set(opt).from(element).save().then(function() {
-                overlay.innerHTML = '<div style="font-size:17px;font-weight:700;margin-bottom:6px;">PDF descargado con éxito</div><div style="font-size:13px;color:#555;">Cerrando pestaña...</div>';
-                setTimeout(function() { window.close(); }, 1000);
-              }).catch(function(err) {
-                console.error("Error generating PDF:", err);
-                overlay.remove();
+            var imgs = Array.prototype.slice.call(element.querySelectorAll("img"));
+            var waitImages = Promise.all(imgs.map(function(img) {
+              if (img.complete) {
+                return typeof img.decode === "function" ? img.decode().catch(function() {}) : Promise.resolve();
+              }
+              return new Promise(function(resolve) {
+                img.addEventListener("load", resolve, { once: true });
+                img.addEventListener("error", resolve, { once: true });
               });
-            }, 300);
+            }));
+            waitImages.then(function() {
+              setTimeout(function() {
+                html2pdf().set(opt).from(element).save().then(function() {
+                  overlay.innerHTML = '<div style="font-size:17px;font-weight:700;margin-bottom:6px;">PDF descargado con éxito</div><div style="font-size:13px;color:#555;">Cerrando pestaña...</div>';
+                  setTimeout(function() { window.close(); }, 1000);
+                }).catch(function(err) {
+                  console.error("Error generating PDF:", err);
+                  overlay.remove();
+                });
+              }, 200);
+            });
           });
          </script>`;
 

@@ -75,7 +75,7 @@ export const DashboardShippings: React.FC<DashboardShippingsProps> = ({
   const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
 
   // Label Print Format
-  const [printFormat, setPrintFormat] = useState<ShippingLabelFormat>("compacto");
+  const [printFormat, setPrintFormat] = useState<ShippingLabelFormat>("ticket-a4");
 
   // Auto-select latest shipment when available so preview is immediately useful
   React.useEffect(() => {
