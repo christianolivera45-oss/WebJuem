@@ -564,7 +564,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
         const fixedFee = it.costoFijoML !== undefined && it.costoFijoML !== "" ? Number(it.costoFijoML) : 15;
         return {
           ...it,
-          comisionML: calculateMlCommission(effectiveUnitPrice, pctRate, fixedFee)
+          comisionML: calculateMlCommission(effectiveUnitPrice, pctRate, fixedFee),
+          comisionMLTotalInput: undefined
         };
       }
       return it;
@@ -646,7 +647,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
   // Update item price, quantity, promo discount, or ML commission in transaction cart
   const handleUpdateSaleItem = (
     index: number,
-    field: "quantity" | "unitPrice" | "comisionML" | "comisionMLPorcentaje" | "costoFijoML" | "promoDiscountPct",
+    field: "quantity" | "unitPrice" | "comisionML" | "comisionMLTotal" | "comisionMLPorcentaje" | "costoFijoML" | "promoDiscountPct",
     value: string | number
   ) => {
     const isMLCanal = isMercadoLibreChannel(newSaleCanal);
@@ -662,6 +663,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
           updatedItem.quantity = qtyVal;
           const numPrice = Number(updatedItem.unitPrice) || 0;
           updatedItem.totalPrice = Number((qtyVal * numPrice).toFixed(2));
+          updatedItem.comisionMLTotalInput = undefined;
           shouldRecalcForCoupon = true;
           return updatedItem;
         }
@@ -678,6 +680,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
               const newPrice = Number((listBase * (1 - pctNum / 100)).toFixed(2));
               updatedItem.unitPrice = newPrice;
               updatedItem.totalPrice = Number((updatedItem.quantity * newPrice).toFixed(2));
+              updatedItem.comisionMLTotalInput = undefined;
               shouldRecalcForCoupon = true;
             }
           }
@@ -689,12 +692,14 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
           updatedItem.promoDiscountPct = "";
           const numPrice = Number(value) || 0;
           updatedItem.totalPrice = Number((updatedItem.quantity * numPrice).toFixed(2));
+          updatedItem.comisionMLTotalInput = undefined;
           shouldRecalcForCoupon = true;
           return updatedItem;
         }
 
         if (field === "comisionMLPorcentaje") {
           updatedItem.comisionMLPorcentaje = value;
+          updatedItem.comisionMLTotalInput = undefined;
           if (value !== "" && Number(value) > 0) {
             shouldRecalcForCoupon = true;
           }
@@ -703,14 +708,25 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
         if (field === "costoFijoML") {
           updatedItem.costoFijoML = value;
+          updatedItem.comisionMLTotalInput = undefined;
           if (Number(updatedItem.comisionMLPorcentaje || 0) > 0) {
             shouldRecalcForCoupon = true;
           }
           return updatedItem;
         }
 
-        // Direct override on comisionML
+        if (field === "comisionMLTotal") {
+          const totalRaw = String(value);
+          updatedItem.comisionMLTotalInput = totalRaw;
+          const totalNum = parseDecimalInput(totalRaw);
+          const qtyNum = Math.max(1, Number(updatedItem.quantity) || 1);
+          updatedItem.comisionML = Number((totalNum / qtyNum).toFixed(2));
+          return updatedItem;
+        }
+
+        // Direct override on comisionML (per unit)
         updatedItem.comisionML = value;
+        updatedItem.comisionMLTotalInput = undefined;
         return updatedItem;
       });
 
@@ -2032,14 +2048,25 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                         <span className="block text-[9.5px] font-sans font-bold text-amber-400 uppercase">2. Cargos por Venta</span>
                                         <span className="text-sm font-black text-amber-400">-$ {formatUYU(totalComisionML)}</span>
                                       </div>
-                                      <div className="p-2.5 bg-zinc-950/60 rounded-xl border border-rose-500/20">
-                                        <span className="block text-[9.5px] font-sans font-bold text-rose-400 uppercase">3. Cargo Mercado Envíos</span>
-                                        <span className="text-sm font-black text-rose-400">
-                                          {mlShippingFee > 0 ? `-$ ${formatUYU(mlShippingFee)}` : "$ 0"}
+                                      <div className={`p-2.5 bg-zinc-950/60 rounded-xl border ${mlShippingFee > 0 ? "border-rose-500/20" : "border-sky-500/20"}`}>
+                                        <span className={`block text-[9.5px] font-sans font-bold uppercase ${mlShippingFee > 0 ? "text-rose-400" : "text-sky-400"}`}>
+                                          {mlShippingFee > 0 ? "3. Cargo Mercado Envíos" : "3. Envíos"}
                                         </span>
-                                        {(order.shippingCost || 0) > 0 && (
+                                        {mlShippingFee > 0 ? (
+                                          <span className="text-sm font-black text-rose-400">-$ {formatUYU(mlShippingFee)}</span>
+                                        ) : (order.shippingCost || 0) > 0 ? (
+                                          <span className="text-sm font-black text-sky-400">$ {formatUYU(order.shippingCost || 0)}</span>
+                                        ) : (
+                                          <span className="text-sm font-black text-zinc-400">$ 0</span>
+                                        )}
+                                        {mlShippingFee > 0 && (order.shippingCost || 0) > 0 && (
                                           <span className="block text-[9.5px] text-sky-400 font-bold mt-0.5">
-                                            Envío cobrado: +$ {formatUYU(order.shippingCost || 0)}
+                                            A cargo comprador: +$ {formatUYU(order.shippingCost || 0)}
+                                          </span>
+                                        )}
+                                        {mlShippingFee === 0 && (order.shippingCost || 0) > 0 && (
+                                          <span className="block text-[9px] text-zinc-400 font-bold mt-0.5">
+                                            A cargo del comprador
                                           </span>
                                         )}
                                       </div>
@@ -2627,7 +2654,13 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                       const itemSubtotal = Number((item.quantity * numUnitPrice).toFixed(2));
                       const itemCostoTotal = item.quantity * (Number(item.costPrice) || 0);
                       const itemComisionTotal = isMLCanal ? Number((item.quantity * numComUnit).toFixed(2)) : 0;
-                      const itemProfit = itemSubtotal - itemCostoTotal - itemComisionTotal;
+                      const grossCartSub = newSaleItems.reduce((acc, it) => acc + (Number(it.totalPrice) || 0), 0);
+                      const cleanCartDisc = Math.min(grossCartSub, parseDecimalInput(newSaleDiscountAmount));
+                      const itemCouponShare = isMLCanal && grossCartSub > 0 && cleanCartDisc > 0
+                        ? Number((cleanCartDisc * (itemSubtotal / grossCartSub)).toFixed(2))
+                        : 0;
+                      const itemNetSubtotal = Number((itemSubtotal - itemCouponShare).toFixed(2));
+                      const itemProfit = itemNetSubtotal - itemCostoTotal - itemComisionTotal;
                       
                       // Find matched product to retrieve its thumbnail image and ML list price
                       const matchedProduct = productsList.find(p => String(p.id) === String(item.productId));
@@ -2798,8 +2831,8 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
                                 {/* Fixed ML Fee */}
                                 <div className="flex items-center gap-1">
-                                  <span className="text-[9px] font-bold text-zinc-400 uppercase" title="Costo fijo por unidad que cobra Mercado Libre (por defecto $15 UYU)">
-                                    Fijo $
+                                  <span className="text-[9px] font-bold text-zinc-400 uppercase" title="Costo fijo por unidad que cobra Mercado Libre (ej: si ML muestra $30 por 2 unidades, aquí va 15)">
+                                    Fijo $/u
                                   </span>
                                   <input
                                     type="text"
@@ -2817,7 +2850,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                 {/* Exact Editable Commission ML per Unit */}
                                 <div className="flex items-center gap-1">
                                   <span className="text-[9px] font-extrabold text-amber-400 uppercase">
-                                    Com. ML / u $
+                                    Com. ML/u $
                                   </span>
                                   <input
                                     type="text"
@@ -2832,14 +2865,35 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                                     title="Cargo real de Mercado Libre por unidad (cargo % + costo fijo)"
                                   />
                                 </div>
+
+                                {/* Exact Editable Total ML Commission for the line item */}
+                                <div className="flex items-center gap-1">
+                                  <span className="text-[9px] font-extrabold text-amber-300 uppercase" title="Cargos por venta totales de esta línea (igual que figura en Mercado Libre; se divide automáticamente entre las unidades)">
+                                    Cargo tot. $
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={item.comisionMLTotalInput !== undefined ? item.comisionMLTotalInput : (itemComisionTotal > 0 ? itemComisionTotal.toFixed(2) : "")}
+                                    placeholder="0.00"
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onChange={(e) => {
+                                      const val = e.target.value;
+                                      if (val === "" || /^[0-9]+([.,][0-9]*)?$/.test(val)) {
+                                        handleUpdateSaleItem(idx, "comisionMLTotal", val.replace(",", "."));
+                                      }
+                                    }}
+                                    className="w-20 px-2 py-0.5 text-[11px] font-black outline-none border border-amber-400/50 focus:border-amber-300 rounded-lg font-mono text-right bg-zinc-950 text-amber-200 shadow-inner"
+                                    title="Escribe el total de 'Cargos por venta' que muestra Mercado Libre (ej: 157.84)"
+                                  />
+                                </div>
                               </div>
 
                               <div className="text-[10px] font-mono flex items-center gap-2.5 ml-auto">
                                 <span className="text-amber-400 font-bold">
                                   Cargo: -$ {formatUYU(itemComisionTotal)}
                                 </span>
-                                <span className="text-emerald-300 font-black">
-                                  Neto ML: $ {formatUYU(itemSubtotal - itemComisionTotal)}
+                                <span className="text-emerald-300 font-black" title={itemCouponShare > 0 ? `Precio neto ($${formatUYU(itemNetSubtotal)}) - Cargos ML ($${formatUYU(itemComisionTotal)})` : undefined}>
+                                  Neto ML: $ {formatUYU(itemNetSubtotal - itemComisionTotal)}
                                 </span>
                               </div>
                             </div>
@@ -2998,12 +3052,23 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
 
                   {/* Shipping Cost */}
                   <div className="space-y-1">
-                    <span className="text-[10px] font-black text-zinc-500 uppercase tracking-wider">Costo Envío de Orden ($ UYU)</span>
+                    <span className="text-[10px] font-black uppercase tracking-wider text-zinc-500">
+                      {isMercadoLibreChannel(newSaleCanal) ? (
+                        <span className="text-sky-400">Envíos comprador (+$ UYU)</span>
+                      ) : (
+                        "Costo Envío de Orden ($ UYU)"
+                      )}
+                    </span>
                     <input
                       type="number"
                       value={newSaleShippingCost}
                       onChange={(e) => setNewSaleShippingCost(parseFloat(e.target.value) || 0)}
-                      className="w-full px-3.5 py-2.5 bg-zinc-950/60 border border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 rounded-xl text-xs font-bold font-mono text-right text-white outline-none shadow-inner"
+                      className={`w-full px-3.5 py-2.5 bg-zinc-950/60 border rounded-xl text-xs font-bold font-mono text-right outline-none shadow-inner ${
+                        isMercadoLibreChannel(newSaleCanal)
+                          ? "border-sky-500/40 focus:border-sky-400 text-sky-300"
+                          : "border-zinc-800 focus:border-indigo-500/60 focus:ring-1 focus:ring-indigo-500/30 text-white"
+                      }`}
+                      title={isMercadoLibreChannel(newSaleCanal) ? "Envío a cargo del comprador (ej: $169). Suma al Total a Cobrar ML." : undefined}
                     />
                   </div>
 
@@ -3282,10 +3347,21 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                       )}
                       {isMLCanal && (
                         <div>
-                          <span className="block text-[9.5px] text-rose-400 uppercase font-sans font-bold">M. Envíos</span>
-                          <span className="text-sm font-black text-rose-400">
-                            -$ {formatUYU(totalMlShippingFee)} UYU
+                          <span className="block text-[9.5px] text-rose-400 uppercase font-sans font-bold">
+                            {totalMlShippingFee > 0 ? "M. Envíos (tuyo)" : "Envío comprador"}
                           </span>
+                          <span className={`text-sm font-black ${totalMlShippingFee > 0 ? "text-rose-400" : Number(newSaleShippingCost || 0) > 0 ? "text-sky-400" : "text-zinc-400"}`}>
+                            {totalMlShippingFee > 0
+                              ? `-$ ${formatUYU(totalMlShippingFee)} UYU`
+                              : Number(newSaleShippingCost || 0) > 0
+                                ? `+$ ${formatUYU(Number(newSaleShippingCost))} UYU`
+                                : "$ 0 UYU"}
+                          </span>
+                          {totalMlShippingFee > 0 && Number(newSaleShippingCost || 0) > 0 && (
+                            <span className="block text-[9px] text-sky-400 font-bold">
+                              Comprador: +${formatUYU(Number(newSaleShippingCost))}
+                            </span>
+                          )}
                         </div>
                       )}
                       {isMLCanal && (
@@ -3297,7 +3373,7 @@ export const DashboardOrders: React.FC<DashboardOrdersProps> = ({
                             $ {formatUYU(totalACobrarML)} UYU
                           </span>
                           <span className="text-[8px] text-amber-400/80 font-sans font-bold">
-                            <span>Venta - Cargos - M. Envíos</span>
+                            <span>Venta - Cargos{totalMlShippingFee > 0 ? " - M. Envíos" : ""}</span>
                             {Number(newSaleShippingCost || 0) > 0 && <span> + Envío</span>}
                           </span>
                         </div>
